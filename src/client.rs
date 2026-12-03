@@ -193,6 +193,32 @@ impl PatchRoute {
     }
 }
 
+/// Template prefix of the ≥ v3.9.0 Jsonrpc controller's @api-gate refusal
+/// (`Jsonrpc.php`: `"Method is not available via API: {method}"`). On the
+/// real wire the sentence arrives either whole in `message` or split with
+/// the sentence in `data` (the ≤ v3.8.x shape this client also matches:
+/// message="Method not found", data="Method is not available via API:
+/// patch").
+const GATE_ERROR_PREFIX: &str = "Method is not available via API: ";
+
+/// Whether an RPC -32601 (`message` and `data` concatenated, order
+/// irrelevant) is the @api-gate refusal naming EXACTLY `method`. The name
+/// is matched as the full token after the prefix — `"patchTicket"` must
+/// never satisfy a check for `"patch"` (only the method actually
+/// dispatched can be named, but matching exactly keeps a future gating of
+/// `patchTicket` from being misread as a `patch` gate).
+fn is_gate_error_for(message: &str, data: &str, method: &str) -> bool {
+    let text = format!("{} {}", message, data);
+    let Some(pos) = text.find(GATE_ERROR_PREFIX) else {
+        return false;
+    };
+    let after = &text[pos + GATE_ERROR_PREFIX.len()..];
+    let name = after
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next();
+    name == Some(method)
+}
+
 /// Stable identity key for a ticket across fetches — ids arrive as strings
 /// or numbers depending on the API version.
 fn id_key(item: &Value) -> String {
@@ -553,6 +579,15 @@ impl LeantimeClient {
     ///   propagates as-is: a memoized route must be a proven capability,
     ///   not a guessed one.
     ///
+    /// - Self-heal (stale memo): if the MEMORIZED legacy route hits the
+    ///   @api gate refusal naming exactly `patch`, the only producer of
+    ///   that error is a ≥ v3.9.0 controller — i.e. the instance was
+    ///   upgraded while this process kept its Legacy memo (`patch` is
+    ///   never gated on ≤ v3.8.x, so this cannot false-fire there). The
+    ///   route flips to `patchTicket` and retries ONCE; the retry's own
+    ///   failure propagates and can never re-enter the arm (only the
+    ///   Legacy route flips, and the flip happens before the retry).
+    ///
     /// Returns `(response, method actually used)` — `method` is the wire
     /// name (`"tickets.patchTicket"` | `"tickets.patch"`), ready to be
     /// surfaced as `apiMethod` in the caller's result envelope. Partial
@@ -598,8 +633,25 @@ impl LeantimeClient {
             }
         };
         let method = route.method();
-        let params = json!({ "id": id, (route.params_key()): values });
-        self.call(method, params).await.map(|v| (v, method))
+        let params = json!({ "id": id, (route.params_key()): &values });
+        match self.call(method, params).await {
+            Ok(v) => Ok((v, method)),
+            Err(ApiError::Rpc {
+                code: -32601,
+                ref message,
+                ref data,
+            }) if route == PatchRoute::Patch && is_gate_error_for(message, data, "patch") => {
+                self.patch_route = Some(PatchRoute::PatchTicket);
+                let v = self
+                    .call(
+                        PatchRoute::PatchTicket.method(),
+                        json!({ "id": id, "values": &values }),
+                    )
+                    .await?;
+                Ok((v, PatchRoute::PatchTicket.method()))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Fetch `comments.getComments` for many tickets with bounded concurrency.

@@ -3345,6 +3345,345 @@ async fn update_ticket_other_32601_propagates_without_fallback() {
     fallback.assert(); // no write was attempted on the fallback route
 }
 
+/// STALE-MEMO SELF-HEAL: a process holding the legacy memo faces an
+/// instance upgraded to ≥ v3.9.0. Call 1 establishes the Legacy memo the
+/// honest way (probe refused by ≤ v3.8.x, ungated `patch` writes OK).
+/// Call 2 then hits the @api-gate refusal naming exactly `patch` — REAL
+/// 3.13.2 wire shape, split across both fields (message="Method not
+/// found", data="Method is not available via API: patch") — the route
+/// flips to `patchTicket`, retries ONCE, and the envelope reports the
+/// route that actually wrote. Call 3 goes straight to `patchTicket`
+/// (memo Modern, no re-probe, no legacy call). Mock creation order drives
+/// mockito 1.7 matching (first matching mock with missing hits wins).
+#[tokio::test]
+async fn update_ticket_stale_legacy_route_self_heals_after_upgrade() {
+    let mut server = Server::new_async().await;
+    let url = server.url();
+    update_ticket_read_mocks(
+        &mut server,
+        json!({"id": "9", "projectId": "3", "headline": "Old", "status": "3"}),
+    )
+    .await;
+    // 1st: the probe that LEGACY-ized the memo (≤ v3.8.x refusal shape).
+    let probe = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err_data(
+            -32601,
+            "Method not found",
+            "Method doesn't exist: patchTicket",
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    // 2nd: call 1's legacy write — instance still ≤ v3.8.x, all normal.
+    let patch_ok = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!([true])))
+        .expect(1)
+        .create_async()
+        .await;
+    // 3rd: call 2's legacy write — the instance was UPGRADED in between.
+    let patch_gated = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err_data(
+            -32601,
+            "Method not found",
+            "Method is not available via API: patch",
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    // 4th: the self-heal retry (memo flipped BEFORE the retry).
+    let retry = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!(true)))
+        .expect(1)
+        .create_async()
+        .await;
+    // 5th: the memo is Modern now — call 3 must NOT re-probe and must NOT
+    // touch the legacy route.
+    let second = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!(true)))
+        .expect(1)
+        .create_async()
+        .await;
+
+    let tool = get_tool("leantime_update_ticket");
+    let client: ClientRef = std::sync::Arc::new(tokio::sync::Mutex::new(LeantimeClient::new(
+        &url, "test-key",
+    )));
+    // Call 1: instance still legacy — normal negotiation, normal write.
+    let r = (tool.handler)(
+        json!({"ticketId": "9", "headline": "Before upgrade"}),
+        client.clone(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["apiMethod"], json!("tickets.patch"));
+
+    // Call 2: the instance was upgraded in between — self-heal.
+    let r = (tool.handler)(
+        json!({"ticketId": "9", "headline": "After upgrade"}),
+        client.clone(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(
+        parsed["apiMethod"],
+        json!("tickets.patchTicket"),
+        "the envelope must report the route that actually wrote (the self-heal retry)"
+    );
+
+    // Call 3: the memo is Modern — straight through.
+    let r = (tool.handler)(
+        json!({"ticketId": "9", "headline": "After upgrade 2"}),
+        client.clone(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["apiMethod"], json!("tickets.patchTicket"));
+
+    probe.assert(); // exactly one probe total
+    patch_ok.assert(); // call 1's legacy write
+    patch_gated.assert(); // call 2's refused legacy attempt
+    retry.assert(); // exactly one self-heal retry
+    second.assert(); // call 3, straight through the modern route
+}
+
+/// The self-heal retry's own failure propagates and never loops: the
+/// flipped route failing with a business error surfaces THAT error,
+/// `patch` is never re-attempted, `patchTicket` is never re-attempted —
+/// and the memo stays Modern (the retry error came from a WORKING route:
+/// the method dispatched, so the capability is proven; the next call goes
+/// straight to `patchTicket`).
+#[tokio::test]
+async fn update_ticket_self_heal_retry_failure_propagates_without_loop() {
+    let mut server = Server::new_async().await;
+    let url = server.url();
+    update_ticket_read_mocks(
+        &mut server,
+        json!({"id": "9", "projectId": "3", "headline": "Old", "status": "3"}),
+    )
+    .await;
+    let probe = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err_data(
+            -32601,
+            "Method not found",
+            "Method doesn't exist: patchTicket",
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    let patch_ok = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!([true])))
+        .expect(1)
+        .create_async()
+        .await;
+    let patch_gated = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err_data(
+            -32601,
+            "Method not found",
+            "Method is not available via API: patch",
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    let retry = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err(-32602, "Invalid params"))
+        .expect(1)
+        .create_async()
+        .await;
+    let next = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!(true)))
+        .expect(1)
+        .create_async()
+        .await;
+
+    let tool = get_tool("leantime_update_ticket");
+    let client: ClientRef = std::sync::Arc::new(tokio::sync::Mutex::new(LeantimeClient::new(
+        &url, "test-key",
+    )));
+    // Call 1: establish the Legacy memo on the still-legacy instance.
+    let r = (tool.handler)(
+        json!({"ticketId": "9", "headline": "Before upgrade"}),
+        client.clone(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed["apiMethod"], json!("tickets.patch"));
+
+    // Call 2: upgrade happened — the self-heal retry fails on business
+    // error and propagates.
+    let r = (tool.handler)(
+        json!({"ticketId": "9", "headline": "After upgrade"}),
+        client.clone(),
+    )
+    .await;
+    let (is_err, text) = parse(&r);
+    assert!(
+        is_err,
+        "expected the retry's error to propagate: {:?}",
+        text
+    );
+    let text = text.as_str().unwrap_or_default();
+    assert!(text.contains("-32602"), "{}", text);
+
+    // Call 3: memo stayed Modern (the retry error was business-level, so
+    // the modern route is a proven capability) — straight to patchTicket.
+    let r = (tool.handler)(
+        json!({"ticketId": "9", "headline": "After upgrade 2"}),
+        client.clone(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed["apiMethod"], json!("tickets.patchTicket"));
+
+    probe.assert();
+    patch_ok.assert(); // call 1's legacy write
+    patch_gated.assert(); // call 2's ONE gated attempt
+    retry.assert(); // ONE self-heal retry — no repeated patchTicket attempts
+    next.assert(); // call 3, straight through the modern route
+}
+
+/// A -32601 on the LEGACY route that is not the @api-gate refusal naming
+/// `patch` (here: a hypothetical "Method doesn't exist: patch") is NOT a
+/// stale-memo signal — it propagates, the memo stays Legacy, and no
+/// `patchTicket` write is ever attempted.
+#[tokio::test]
+async fn update_ticket_legacy_other_32601_propagates_without_flip() {
+    let mut server = Server::new_async().await;
+    let url = server.url();
+    update_ticket_read_mocks(
+        &mut server,
+        json!({"id": "9", "projectId": "3", "headline": "Old", "status": "3"}),
+    )
+    .await;
+    let probe = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err_data(
+            -32601,
+            "Method not found",
+            "Method doesn't exist: patchTicket",
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    let patch = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err(-32601, "Method doesn't exist: patch"))
+        .expect(2) // BOTH updates stay on the legacy route — memo not flipped
+        .create_async()
+        .await;
+    let patched_ticket_write = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!(true)))
+        .expect(0) // a flip would write here — must never happen
+        .create_async()
+        .await;
+
+    let tool = get_tool("leantime_update_ticket");
+    let client: ClientRef = std::sync::Arc::new(tokio::sync::Mutex::new(LeantimeClient::new(
+        &url, "test-key",
+    )));
+    for headline in ["First", "Second"] {
+        let r = (tool.handler)(
+            json!({"ticketId": "9", "headline": headline}),
+            client.clone(),
+        )
+        .await;
+        let (is_err, text) = parse(&r);
+        assert!(is_err, "expected propagation: {:?}", text);
+        let text = text.as_str().unwrap_or_default();
+        assert!(
+            text.contains("-32601") && text.contains("patch"),
+            "{}",
+            text
+        );
+    }
+    probe.assert(); // no re-probe: the memo stays Legacy
+    patch.assert(); // both writes attempted on the legacy route
+    patched_ticket_write.assert(); // zero patchTicket writes — never flipped
+}
+
 /// A business-level Rpc error (ValidationException shape) is an answer from
 /// a WORKING route: it surfaces as error_result, never falls back, and is
 /// never memoized — the next call probes again.
