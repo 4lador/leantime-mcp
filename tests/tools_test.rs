@@ -3915,6 +3915,105 @@ async fn bulk_update_legacy_summary_reports_route_that_wrote() {
     patch.assert();
 }
 
+/// Mid-batch self-heal: the instance is upgraded BETWEEN two items of the
+/// same batch — item 1 writes via `patch` (legacy memo), item 2's legacy
+/// attempt hits the @api gate, the route flips and the retry writes via
+/// `patchTicket`. The summary must never report one route when two were
+/// used: an explicit `from->to` marker on `summary.apiMethod` plus a
+/// warnings entry; items still never carry the key.
+#[tokio::test]
+async fn bulk_update_mixed_route_summary_reports_switch() {
+    let mut server = Server::new_async().await;
+    // 1st: item 1's probe (legacy refusal → memo Legacy).
+    let probe = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err_data(
+            -32601,
+            "Method not found",
+            "Method doesn't exist: patchTicket",
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    // 2nd: item 1's legacy write — instance still ≤ v3.8.x.
+    let patch_ok = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!([true])))
+        .expect(1)
+        .create_async()
+        .await;
+    // 3rd: item 2's legacy attempt — the instance was UPGRADED in between.
+    let patch_gated = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_err_data(
+            -32601,
+            "Method not found",
+            "Method is not available via API: patch",
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    // 4th: item 2's self-heal retry — the write succeeds on the modern route.
+    let retry = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!(true)))
+        .expect(1)
+        .create_async()
+        .await;
+
+    let r = call(
+        "leantime_bulk_update_tickets",
+        json!({"projectId": "5", "updates": [
+            {"ticketId": "1", "headline": "before upgrade"},
+            {"ticketId": "2", "headline": "after upgrade"},
+        ]}),
+        &server.url(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed["summary"]["created"], json!(2));
+    assert_eq!(
+        parsed["summary"]["apiMethod"],
+        json!("tickets.patch->tickets.patchTicket")
+    );
+    let warnings = parsed["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings.iter().any(|w| w["field"] == json!("apiMethod")
+            && w["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("route switched mid-batch"))),
+        "missing route-switch warning: {:?}",
+        warnings
+    );
+    assert!(parsed["results"][0].get("apiMethod").is_none());
+    assert!(parsed["results"][1].get("apiMethod").is_none());
+    probe.assert();
+    patch_ok.assert();
+    patch_gated.assert();
+    retry.assert();
+}
+
 // ------------------------------------------------- bulk timeout warning (#632)
 
 fn n_unassigned_tickets(n: usize) -> Vec<Value> {
