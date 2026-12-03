@@ -56,6 +56,27 @@ fn build_create_payload(pid_num: &Value, t: &Value) -> Value {
     v
 }
 
+/// Extract the new-ticket id from an addTicket response.
+///
+/// Wire shapes verified on real instances: 3.7.3 wraps the scalar service
+/// return in a single-element array (`["42"]` — the Jsonrpc `settype`
+/// quirk), 3.13.2 returns the bare id (`42`, or `"42"` as a string).
+/// Returns `None` when the body carries no usable id — Leantime soft
+/// errors, booleans, containers with != 1 element — so the caller can
+/// surface the RAW body: a create that succeeded but whose id could not
+/// be parsed must never masquerade as a clean failure row without its
+/// evidence.
+fn created_id(v: &Value) -> Option<&Value> {
+    let effective = match v {
+        Value::Array(a) if a.len() == 1 => &a[0],
+        _ => v,
+    };
+    match effective {
+        Value::Number(_) | Value::String(_) => Some(effective),
+        _ => None,
+    }
+}
+
 fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> + Send>> {
     Box::pin(async move {
         let mut c = cl.lock().await;
@@ -172,14 +193,20 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
 
             match c.call("tickets.addTicket", json!({ "values": v })).await {
                 Ok(r) => {
-                    if let Some(id) = r.as_array().and_then(|x| x.first()) {
+                    if let Some(id) = created_id(&r) {
                         let id_str = match id {
                             Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
                         results.push(json!({ "index": i + 1, "ok": true, "id": id_str }));
+                    } else if is_leantime_error(&r) {
+                        results.push(
+                            json!({ "index": i + 1, "ok": false, "error": leantime_error_msg(&r) }),
+                        );
                     } else {
-                        results.push(json!({ "index": i + 1, "ok": false, "error": "unexpected API response" }));
+                        results.push(
+                            json!({ "index": i + 1, "ok": false, "error": format!("unexpected API response: {r}") }),
+                        );
                     }
                 }
                 Err(e) => {
@@ -325,6 +352,7 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
         }
 
         let mut results = Vec::new();
+        let mut wrote_method: Option<&'static str> = None;
         for (i, u) in updates.iter().enumerate() {
             let tid = match u.get("ticketId") {
                 Some(Value::String(s)) => s.clone(),
@@ -337,11 +365,15 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
                 results.push(json!({ "index": i + 1, "ok": false, "id": tid, "error": "no fields to update" }));
                 continue;
             }
-            match c
-                .call("tickets.patch", json!({ "id": tid, "params": ch }))
-                .await
-            {
-                Ok(r) => {
+            match c.patch_ticket_compat(&tid, ch).await {
+                Ok((r, api_method)) => {
+                    // The memo guarantees every write of this batch uses the
+                    // same route — the summary reports it once (never per
+                    // item). A soft-error response still counts as "the
+                    // server processed the write on this route"; items that
+                    // error out before an answer (network, Rpc) record
+                    // nothing, so an all-failed batch carries no apiMethod.
+                    wrote_method.get_or_insert(api_method);
                     let ok = mutation_ok(&r);
                     results.push(json!({ "index": i + 1, "ok": ok, "id": tid }));
                 }
@@ -351,6 +383,9 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
             }
         }
         let mut summary = bulk_summary(results);
+        if let Some(m) = wrote_method {
+            summary["summary"]["apiMethod"] = json!(m);
+        }
         if let Some(w) = batch_timeout_warning(updates.len(), c.rate_limit()) {
             summary["warnings"] = json!(vec![w]);
         }
@@ -370,6 +405,7 @@ fn h_bulk_schedule(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
             return error_result(&e);
         }
         let mut results = Vec::new();
+        let mut wrote_method: Option<&'static str> = None;
         for (i, s) in schedules.iter().enumerate() {
             let tid = match s.get("ticketId") {
                 Some(Value::String(t)) => t.clone(),
@@ -391,11 +427,9 @@ fn h_bulk_schedule(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
                 results.push(json!({ "index": i + 1, "ok": false, "id": tid, "error": "nothing to schedule" }));
                 continue;
             }
-            match c
-                .call("tickets.patch", json!({ "id": tid, "params": ch }))
-                .await
-            {
-                Ok(r) => {
+            match c.patch_ticket_compat(&tid, ch).await {
+                Ok((r, api_method)) => {
+                    wrote_method.get_or_insert(api_method);
                     let ok = mutation_ok(&r);
                     results.push(json!({ "index": i + 1, "ok": ok, "id": tid }));
                 }
@@ -405,6 +439,9 @@ fn h_bulk_schedule(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
             }
         }
         let mut summary = bulk_summary(results);
+        if let Some(m) = wrote_method {
+            summary["summary"]["apiMethod"] = json!(m);
+        }
         // No dry-run phase on this tool — the execution envelope is the
         // only place the timeout warning can live.
         if let Some(w) = batch_timeout_warning(schedules.len(), c.rate_limit()) {

@@ -142,6 +142,55 @@ pub struct LeantimeClient {
     /// opted in via `progressToken`. Taken/restored around each request so
     /// the retry loop can announce 429 waits without borrow conflicts.
     progress: Option<ProgressSink>,
+    /// Negotiated route for ticket patches ([`PatchRoute`]). `None` until
+    /// the first patch probes the instance; `Some` from then on — the
+    /// probe answer is unambiguous, so it is never re-asked.
+    patch_route: Option<PatchRoute>,
+}
+
+/// Which RPC method ticket patches go through on this instance —
+/// negotiated once per client, then remembered for the client's lifetime
+/// (the MCP server builds exactly one client per process, so this is
+/// effectively a process-wide capability memo).
+///
+/// Why a negotiation at all: Leantime ≥ v3.9.0 gates its JSON-RPC surface
+/// behind a `@api` docblock allowlist (`Jsonrpc.php`, commit `dd8e7ac6`).
+/// `Tickets::patch()` never carried `@api`, so on those instances every
+/// `tickets.patch` call is refused with -32601 "Method is not available
+/// via API: patch". `Tickets::patchTicket()` carries `@api` from its
+/// introduction (v3.9.0) through latest, delegates to `patch()` internally,
+/// and its patchable-field list covers everything this server sends —
+/// so it is the primary method. On ≤ v3.8.x instances `patchTicket` does
+/// not exist yet (the controller answers -32601 "Method doesn't exist:
+/// patchTicket" BEFORE any write) and ungated `patch` passes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PatchRoute {
+    /// Modern instances (≥ v3.9.0): `patchTicket {"id", "values"}`.
+    PatchTicket,
+    /// Legacy instances (≤ v3.8.x): `patch {"id", "params"}` — note the
+    /// different parameter name; it mirrors the PHP method signature
+    /// `patch($id, $params)`.
+    Patch,
+}
+
+impl PatchRoute {
+    /// JSON-RPC method name as sent on the wire (without the
+    /// `leantime.rpc.` prefix — [`LeantimeClient::call`] adds it).
+    fn method(self) -> &'static str {
+        match self {
+            PatchRoute::PatchTicket => "tickets.patchTicket",
+            PatchRoute::Patch => "tickets.patch",
+        }
+    }
+
+    /// Named parameter carrying the field map: `values` for `patchTicket`,
+    /// `params` for `patch`.
+    fn params_key(self) -> &'static str {
+        match self {
+            PatchRoute::PatchTicket => "values",
+            PatchRoute::Patch => "params",
+        }
+    }
 }
 
 /// Stable identity key for a ticket across fetches — ids arrive as strings
@@ -410,6 +459,7 @@ impl LeantimeClient {
             user_cache: None,
             idempotency_dir: None,
             progress: None,
+            patch_route: None,
         }
     }
 
@@ -482,6 +532,74 @@ impl LeantimeClient {
         }
         self.progress = progress;
         result
+    }
+
+    /// Patch a ticket (or milestone — a milestone is a ticket) through the
+    /// instance's available method, negotiating once and remembering the
+    /// answer ([`PatchRoute`]).
+    ///
+    /// Contract (SPEC-011):
+    /// - First call probes `tickets.patchTicket` with `{"id", "values"}` —
+    ///   modern instances (≥ v3.9.0) accept it directly, so the majority
+    ///   path never wastes a request.
+    /// - The unambiguous "method not exposed" -32601 that names
+    ///   `patchTicket` (in the message OR the data field — the ≤ v3.8.x
+    ///   controller answers "Method doesn't exist: patchTicket" split
+    ///   across both, BEFORE dispatching, so the probe is a server-side
+    ///   no-op) switches the route to `tickets.patch` with `{"id",
+    ///   "params"}` and MEMORIZES it: later calls go straight to `patch`.
+    /// - Everything else — network errors, 429s, business errors, any
+    ///   -32601 that does not name `patchTicket` — is NEVER memoized and
+    ///   propagates as-is: a memoized route must be a proven capability,
+    ///   not a guessed one.
+    ///
+    /// Returns `(response, method actually used)` — `method` is the wire
+    /// name (`"tickets.patchTicket"` | `"tickets.patch"`), ready to be
+    /// surfaced as `apiMethod` in the caller's result envelope. Partial
+    /// semantics are preserved on every route: only the provided keys are
+    /// in `values`/`params`, omitted fields are never reset.
+    pub async fn patch_ticket_compat(
+        &mut self,
+        id: &str,
+        values: Value,
+    ) -> Result<(Value, &'static str), ApiError> {
+        let route = match self.patch_route {
+            Some(r) => r,
+            None => {
+                match self
+                    .call("tickets.patchTicket", json!({ "id": id, "values": values }))
+                    .await
+                {
+                    Ok(v) => {
+                        self.patch_route = Some(PatchRoute::PatchTicket);
+                        return Ok((v, PatchRoute::PatchTicket.method()));
+                    }
+                    Err(ApiError::Rpc {
+                        code: -32601,
+                        ref message,
+                        ref data,
+                    }) if format!("{}{}", message, data).contains("patchTicket") => {
+                        // Legacy (or future un-exposed) instance: remember
+                        // BEFORE the fallback call — the probe answer is
+                        // definitive even if the fallback itself fails.
+                        // The method name can arrive in EITHER field: the
+                        // 3.7.3 controller answers message="Method not
+                        // found" + data="Method doesn't exist: patchTicket"
+                        // (data carries the client's ` — ` separator), older
+                        // ones put the whole sentence in the message.
+                        self.patch_route = Some(PatchRoute::Patch);
+                        let v = self
+                            .call("tickets.patch", json!({ "id": id, "params": values }))
+                            .await?;
+                        return Ok((v, PatchRoute::Patch.method()));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let method = route.method();
+        let params = json!({ "id": id, (route.params_key()): values });
+        self.call(method, params).await.map(|v| (v, method))
     }
 
     /// Fetch `comments.getComments` for many tickets with bounded concurrency.

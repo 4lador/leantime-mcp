@@ -150,6 +150,39 @@ jobs:
         if: always()
         run: docker compose down -v
 
+  # Contract tests against a MODERN pinned release (3.13.2): the @api
+  # allowlist landed in v3.9.0 (Jsonrpc.php, commit dd8e7ac6) — this is the
+  # job that keeps the patchTicket route (SPEC-011) honest. Pinned tag =
+  # reproducible; unlike :latest there is no baseline phase.
+  local-e2e-3.13.2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Start Leantime 3.13.2 (docker compose)
+        run: docker compose up -d
+        env:
+          LEANTIME_IMAGE: leantime/leantime:3.13.2
+      - name: Bootstrap instance
+        run: set -o pipefail && bash scripts/local-instance-bootstrap.sh | tail -1 > /tmp/key
+      - name: Smoke e2e (binary-level MCP checks)
+        run: |
+          export LEANTIME_URL=http://localhost:8090
+          export LEANTIME_API_KEY="$(cat /tmp/key)"
+          bash tests/e2e/run.sh
+      - name: Exhaustive e2e against 3.13.2 (@api allowlist compat)
+        run: |
+          export LEANTIME_URL=http://localhost:8090
+          export LEANTIME_API_KEY="$(cat /tmp/key)"
+          export LEANTIME_E2E=local
+          cargo test --test e2e_local -- --nocapture --test-threads=1
+      - name: Teardown
+        if: always()
+        run: docker compose down -v
+
   # Contract tests against the LATEST Leantime release (API drift
   # detection). Hardened: 7 consecutive green runs established the
   # baseline (v2.7.0 through v2.8.0) — a failure now blocks the pipeline.
@@ -186,7 +219,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test-linux, smoke-windows, smoke-macos, msrv, local-e2e]
+    needs: [test-linux, smoke-windows, smoke-macos, msrv, local-e2e, local-e2e-3.13.2]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -245,7 +278,7 @@ jobs:
   # so a failed publish never leaves half-built artifacts behind.
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test-linux, smoke-windows, smoke-macos, msrv, local-e2e, release]
+    needs: [test-linux, smoke-windows, smoke-macos, msrv, local-e2e, local-e2e-3.13.2, release]
     runs-on: ubuntu-latest
     permissions:
       id-token: write # OIDC for crates.io trusted publishing + registry
