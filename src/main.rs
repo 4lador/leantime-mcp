@@ -109,6 +109,14 @@ async fn main() {
                             .help("Pin a keyring instance profile (bare command + LEANTIME_INSTANCE env)"))
                         .arg(Arg::new("name").long("name").value_name("SERVER")
                             .help("Server name in the config (default: leantime)")),
+                )
+                .subcommand(
+                    Command::new("hermes")
+                        .about("Hermes Agent (~/.hermes/config.yaml — global only; an existing config is never rewritten)")
+                        .arg(Arg::new("instance").long("instance").value_name("PROFILE")
+                            .help("Pin a keyring instance profile (bare command + LEANTIME_INSTANCE env)"))
+                        .arg(Arg::new("name").long("name").value_name("SERVER")
+                            .help("Server name in the config (default: leantime)")),
                 ),
         )
         .subcommand(

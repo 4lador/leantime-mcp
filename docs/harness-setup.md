@@ -10,7 +10,7 @@ plus per-project setups and multiple instances. See the
 leantmcp url set https://your-instance.leantime.io   # once
 leantmcp key set                                      # once — hidden prompt
 leantmcp setup <your-harness>                         # writes the config (see table)
-                                                       # bare `leantmcp setup` = `setup opencode`
+                                                        # bare `leantmcp setup` = `setup opencode`
 leantmcp doctor                                       # verify everything end-to-end
 ```
 
@@ -25,13 +25,15 @@ Options:
 
 ## Harness reference
 
-| Harness | Default scope | Project file | Global file |
+| Harness | Docs | Default scope | Config file |
 |---|---|---|---|
-| opencode | global | `./opencode.json` (merges with global; `{file:}` pointers, git-safe) | `~/.opencode/opencode.json` |
-| Claude Code | **project** (its committable form) | `./.mcp.json` | user scope via the `claude` CLI (printed for you) |
-| Claude Desktop | global (GUI app — no project concept) | — | `claude_desktop_config.json` (path per OS) |
-| Cursor | global | `./.cursor/mcp.json` (merge) | `~/.cursor/mcp.json` (merge) |
-| Codex | global | `./.codex/config.toml` (trusted projects only) | `~/.codex/config.toml` |
+| opencode | [↗](#opencode) | global | `./opencode.json` (merges with global; `{file:}` pointers, git-safe) · `~/.opencode/opencode.json` |
+| Claude Code | [↗](#claude-code) | **project** (its committable form) | `./.mcp.json` · user scope via the `claude` CLI |
+| Claude Desktop | [↗](#claude-desktop) | global (GUI app) | `claude_desktop_config.json` (path per OS) |
+| Cursor | [↗](#cursor) | global | `~/.cursor/mcp.json` (or `./.cursor/mcp.json`) |
+| Codex | [↗](#codex) | global | `~/.codex/config.toml` |
+| Hermes Agent | [↗](#hermes-agent) | global | `~/.hermes/config.yaml` |
+| Any other MCP client | [↗](#any-other-mcp-client) | — | point it at the binary |
 
 Generated configs are **bare commands containing no credentials**: the binary
 resolves credentials from `~/.config/leantime/instances/` at startup —
@@ -48,6 +50,80 @@ The config a harness ends up with is simply:
   }
 }
 ```
+
+## opencode
+
+```bash
+leantmcp setup opencode                 # global: ~/.opencode/opencode.json
+leantmcp setup opencode --scope project # project: ./opencode.json (committable)
+```
+
+When the key already lives in the keyring, project files get `{file:…}`
+pointers — no plaintext secret, opencode substitutes file contents natively.
+
+## Claude Code
+
+```bash
+cd my-repo && leantmcp setup claude-code   # ./.mcp.json — the shared, committable form
+```
+
+For a user-scoped server, Claude Code manages it with its own CLI:
+
+```bash
+claude mcp add leantime --scope user -- /absolute/path/to/leantmcp
+```
+
+## Claude Desktop
+
+```bash
+leantmcp setup claude-desktop   # global only — GUI app, no project concept
+```
+
+Writes `claude_desktop_config.json` (path per OS). Restart Claude Desktop after.
+
+## Cursor
+
+```bash
+leantmcp setup cursor                   # global: ~/.cursor/mcp.json (merge)
+leantmcp setup cursor --scope project   # project: ./.cursor/mcp.json (merge)
+```
+
+## Codex
+
+```bash
+leantmcp setup codex   # ~/.codex/config.toml (appends [mcp_servers.leantime])
+```
+
+Note: project-scoped Codex configs load only in trusted projects.
+
+## Hermes Agent
+
+```bash
+leantmcp setup hermes   # ~/.hermes/config.yaml (global only)
+```
+
+Validated live (2026-12-04): Hermes Agent **v0.23.6** × leantime-mcp **2.10.2** ×
+Leantime 3.13.2 — handshake + 43 tools, one-shot agent flows (list / create →
+update / bulk with `idempotencyKey`), re-read direct confirming persistence.
+
+Hermes specifics:
+
+- **An existing `~/.hermes/config.yaml` is never rewritten** (it is live user
+  YAML with comments): the setup prints the exact block to insert under
+  `mcp_servers:` plus the `hermes mcp add leantime --command … --args serve`
+  equivalent, which performs the merge itself. A missing file is written directly.
+- Keep `supports_parallel_tool_calls: false` (Hermes default — the Leantime rate
+  limit and mutation ordering prefer sequential calls).
+- `single_instance: true` when agents run **without** credentials in env (the
+  keyring and the idempotency journal are shared single-writer state).
+- Trim the 43-tool surface for focused agents: Hermes `tools.exclude` (globs)
+  and/or server-side `leantmcp tools disable destructive`.
+- Secrets: prefer the keyring (above). Alternatives — `${env:VAR}` refs resolved
+  from `~/.hermes/.env`, or literal values in the `env:` block (local/throwaway
+  only: they live in `config.yaml`).
+- Bulk: chunk **≤ 10 items** with an `idempotencyKey`; the Leantime rate limit
+  (10 req/min default) means large batches take minutes — the tool warns when
+  the estimate outlasts a typical client timeout (Hermes default: 300 s).
 
 ## Per-project setup
 
