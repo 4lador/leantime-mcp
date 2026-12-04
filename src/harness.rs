@@ -669,10 +669,15 @@ mod tests {
     use super::*;
 
     /// HOME is process-global — serialize every test that overrides it.
+    /// Both HOME and USERPROFILE are overridden: on Windows,
+    /// `config::home_dir()` reads USERPROFILE FIRST, so a HOME-only
+    /// sandbox would silently let `setup hermes` write the REAL user's
+    /// `~/.hermes/config.yaml`.
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct SandboxedHome {
         old_home: Option<std::ffi::OsString>,
+        old_userprofile: Option<std::ffi::OsString>,
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -680,6 +685,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             let guard = HOME_LOCK.lock().unwrap();
             let old_home = std::env::var_os("HOME");
+            let old_userprofile = std::env::var_os("USERPROFILE");
             let home = std::env::temp_dir().join(format!(
                 "leantmcp-harness-test-{tag}-{}/",
                 std::process::id()
@@ -687,8 +693,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
             std::fs::create_dir_all(home.join(".hermes")).expect("sandbox .hermes dir");
             std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
             Self {
                 old_home,
+                old_userprofile,
                 _guard: guard,
             }
         }
@@ -698,6 +706,9 @@ mod tests {
         fn drop(&mut self) {
             if let Some(h) = &self.old_home {
                 std::env::set_var("HOME", h);
+            }
+            if let Some(up) = &self.old_userprofile {
+                std::env::set_var("USERPROFILE", up);
             }
         }
     }
@@ -799,5 +810,66 @@ mod tests {
         );
         assert!(!r.ok, "project scope must be rejected");
         assert!(r.message.contains("no project scope"), "{}", r.message);
+    }
+
+    /// G3 — yaml_quote must keep the generated YAML valid for hostile-ish
+    /// real-world command paths: spaces (common install layouts), Windows
+    /// backslashes, embedded quotes and colons (a bare colon would break
+    /// the key: value mapping).
+    #[test]
+    fn hermes_command_path_with_spaces_and_backslashes_stays_quoted() {
+        for p in [
+            "/opt/My Tools/leantmcp",
+            "C:\\Users\\me\\bin\\leantmcp.exe",
+            "/weird\"quote\"/leantmcp",
+            "/a:b/leantmcp",
+        ] {
+            let q = yaml_quote(p);
+            assert!(q.starts_with('"') && q.ends_with('"'), "{p} → {q}");
+            // The unquoted, escaped form must round-trip back to the input.
+            let unescaped = q[1..q.len() - 1]
+                .replace("\\\\", "\\")
+                .replace("\\\"", "\"");
+            assert_eq!(unescaped, p, "round-trip failed for {p}");
+        }
+    }
+
+    #[test]
+    fn hermes_custom_server_name_is_used_as_the_config_key() {
+        let _home = SandboxedHome::new("custom-name");
+        let r = setup_hermes("leantime-staging", &None);
+        assert!(r.ok, "{}", r.message);
+        let content = std::fs::read_to_string(hermes_config_path()).expect("config written");
+        assert!(
+            content.contains("  leantime-staging:\n"),
+            "custom server name must be the config key: {content}"
+        );
+        assert!(
+            !content.contains("  leantime:\n"),
+            "default key must not appear"
+        );
+    }
+
+    /// An unknown --instance profile must fail LOUDLY (resolve_instance
+    /// validates against the keyring) — never silently generate a config
+    /// pointing at a profile that does not exist.
+    #[test]
+    fn hermes_unknown_instance_profile_is_rejected() {
+        let _home = SandboxedHome::new("unknown-profile");
+        let r = setup_harness(
+            "hermes",
+            &SetupOptions {
+                scope: None,
+                instance: Some("no-such-profile"),
+                name: None,
+            },
+        );
+        assert!(!r.ok, "unknown profile must be rejected: {}", r.message);
+        let msg = r.message.to_lowercase();
+        assert!(
+            msg.contains("not found") || msg.contains("not available"),
+            "expected a profile-not-found error: {}",
+            r.message
+        );
     }
 }

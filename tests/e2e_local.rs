@@ -1342,3 +1342,90 @@ async fn restore_roundtrip_remaps_ids_and_persists() {
 
     println!("✓ restore roundtrip: ids remapped, content persisted — all green");
 }
+
+/// SPEC-013 — FULL LOOP: `leantmcp setup hermes` writes the sandboxed
+/// config, and Hermes's OWN health probe (`hermes mcp test`) accepts the
+/// generated file end-to-end. This is the reliability test for the
+/// generated artifact itself — not just its shape.
+/// Opt-in: LEANTIME_E2E=local (instance up) and a hermes binary (env
+/// HERMES_BIN, default: ~/.local/bin/hermes — skipped when absent, e.g. CI).
+#[tokio::test]
+async fn setup_hermes_generated_config_passes_hermes_mcp_test() {
+    if std::env::var("LEANTIME_E2E").ok().as_deref() != Some("local") {
+        eprintln!("  ⚠ SKIPPED: set LEANTIME_E2E=local (+ LEANTIME_URL, LEANTIME_API_KEY) to run");
+        return;
+    }
+    let url = std::env::var("LEANTIME_URL").expect("LEANTIME_URL");
+    let key = std::env::var("LEANTIME_API_KEY").expect("LEANTIME_API_KEY");
+    let home = std::env::var("HOME").expect("HOME");
+    let default_hermes = std::path::PathBuf::from(&home).join(".local/bin/hermes");
+    let hermes = std::env::var_os("HERMES_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(default_hermes);
+    if !hermes.exists() {
+        eprintln!(
+            "  ⚠ SKIPPED: hermes binary not found at {} (set HERMES_BIN)",
+            hermes.display()
+        );
+        return;
+    }
+
+    let ts = jiff::Timestamp::now().as_millisecond();
+    let sandbox = std::env::temp_dir().join(format!("leantmcp-e2e-hermes-setup-{}", ts));
+
+    // 1. `setup hermes` against the SANDBOX home (never the real ~/.hermes).
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_leantmcp"))
+        .arg("setup")
+        .arg("hermes")
+        .env("HOME", &sandbox)
+        .env("USERPROFILE", &sandbox)
+        .env("LEANTIME_URL", &url)
+        .env("LEANTIME_API_KEY", &key)
+        .output()
+        .await
+        .expect("run leantmcp setup hermes");
+    assert!(
+        out.status.success(),
+        "setup hermes failed: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 2. The generated file is the minimal bare command — no secrets.
+    let config_path = sandbox.join(".hermes/config.yaml");
+    let content = std::fs::read_to_string(&config_path).expect("generated config");
+    assert!(content.contains("mcp_servers:"), "{content}");
+    assert!(content.contains("  leantime:"), "{content}");
+    assert!(!content.contains("lt_"), "no API key literal: {content}");
+    assert!(
+        !content.contains("LEANTIME_API"),
+        "no API key env: {content}"
+    );
+
+    // 3. Hermes's own probe accepts the generated file (HOME points at the
+    // sandbox so hermes reads THIS config). The connect spawns leantmcp,
+    // which resolves its credentials from the SANDBOX keyring (seeded by
+    // setup's ensure_keyring from the env we passed).
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(240),
+        tokio::process::Command::new(&hermes)
+            .args(["mcp", "test", "leantime"])
+            .env("HOME", &sandbox)
+            .env("USERPROFILE", &sandbox)
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .expect("hermes mcp test timed out after 240s")
+    .expect("spawn hermes mcp test");
+    assert!(
+        out.status.success(),
+        "hermes mcp test failed (exit {:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&sandbox);
+    println!("✓ setup hermes → hermes mcp test: full loop green");
+}
