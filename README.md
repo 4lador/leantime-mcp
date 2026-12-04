@@ -41,7 +41,7 @@ An example session (abridged):
 - `leantime_project_context` — the whole project picture in one call (progress, health, sprint, milestones), under 4 KB
 - `dryRun: true` on every mutation — same validations, `from → to` diffs on updates, no write requests
 - `idempotencyKey` on creation tools — a retried call with an already-succeeded key replays the original result instead of writing a duplicate
-- Result envelopes: structured `truncated` on capped lists, `changed`/`unchanged` diffs on updates — agents see what a call actually did
+- Result envelopes: structured `truncated` on capped lists, `changed`/`unchanged` diffs on updates — agents see what a call actually did; ticket-patch envelopes also carry `apiMethod` (the RPC route actually used — negotiated once per process: `patchTicket` on Leantime ≥ v3.9.0, `patch` with a memoized fallback on ≤ v3.8.x, and a stale memo self-heals if the instance is upgraded mid-process)
 - `LEANTIME_MCP_PROFILE=readonly` — a server-wide execution profile that removes write capabilities entirely
 - Backup retention (`LEANTIME_MCP_BACKUP_RETENTION_DAYS`), atomic backup writes, and a restore manifest mapping every old→new id
 - Bulk operations up to 50 items, validated upfront (all-or-nothing on creates)

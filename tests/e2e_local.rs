@@ -143,6 +143,22 @@ fn id_str(v: &Value) -> String {
     }
 }
 
+/// SPEC-011: every ticket-patch envelope surfaces the route actually used —
+/// `tickets.patchTicket` (Leantime ≥ v3.9.0) or `tickets.patch` (≤ v3.8.x,
+/// after the -32601 capability probe). Which one is version-dependent; that
+/// one of them is present and honest is not.
+fn assert_api_method(v: &Value, label: &str) {
+    let m = v["apiMethod"]
+        .as_str()
+        .unwrap_or_else(|| panic!("[{}] missing apiMethod: {}", label, v));
+    assert!(
+        m == "tickets.patchTicket" || m == "tickets.patch",
+        "[{}] unexpected apiMethod: {}",
+        label,
+        m
+    );
+}
+
 // ---------------------------------------------------------------- the suite
 
 #[tokio::test]
@@ -354,6 +370,7 @@ async fn local_e2e_exhaustive() {
         "update_milestone envelope must report ok — real patch responses are [true], not true: {}",
         upd
     );
+    assert_api_method(&upd, "update_milestone");
 
     let progress = ok(
         &e.call(
@@ -445,6 +462,7 @@ async fn local_e2e_exhaustive() {
         "update_ticket envelope must report ok — real patch responses are [true], not true: {}",
         upd
     );
+    assert_api_method(&upd, "update_ticket");
     let t2 = ok(
         &e.call(
             "leantime_get_ticket",
@@ -696,14 +714,25 @@ async fn local_e2e_exhaustive() {
 
     // ================================================================ 6. bulk operations
     println!("— bulk (fresh client to isolate state)");
-    // Direct RPC probe: the array-wrapped-id quirk at API level
+    // Direct RPC probe: the array-wrapped-id quirk at API level.
+    // Id shape is version-dependent: 3.7.3 wraps the scalar (`["10"]`,
+    // Jsonrpc settype), 3.13.2 returns the bare id (`10`) — capture BOTH,
+    // or the probe ticket escapes the cleanup-only-captured-ids rail and
+    // the final emptiness assertion fails on modern instances.
     {
         let mut probe = LeantimeClient::new(&url, &key);
         let direct = probe.call("tickets.addTicket", json!({
             "values": {"headline": "bulk direct probe", "projectId": pid.parse::<i64>().unwrap_or_default(), "editorId": "1"},
         })).await.expect("direct RPC probe");
-        if let Some(arr) = direct.as_array() {
-            e.capture("tickets", arr[0].clone());
+        let direct_id = match direct.as_array().and_then(|a| a.first()) {
+            Some(v) => Some(v.clone()),
+            None => match &direct {
+                Value::Number(_) | Value::String(_) => Some(direct.clone()),
+                _ => None,
+            },
+        };
+        if let Some(id) = direct_id {
+            e.capture("tickets", id);
         }
     }
 
@@ -734,8 +763,9 @@ async fn local_e2e_exhaustive() {
     assert_eq!(
         bulk["summary"]["created"],
         json!(9),
-        "bulk create summary: {}",
-        bulk["summary"]
+        "bulk create summary: {} — per-item results: {}",
+        bulk["summary"],
+        serde_json::to_string(&bulk["results"]).unwrap_or_default()
     );
     assert_eq!(bulk["summary"]["failed"], json!(0));
     let mut bulk_ids: Vec<String> = Vec::new();
@@ -824,6 +854,13 @@ async fn local_e2e_exhaustive() {
         "bulk update summary: {}",
         bulk["summary"]
     );
+    assert_api_method(&bulk["summary"], "bulk_update summary");
+    // One key at the summary level — never per item.
+    assert!(
+        bulk["results"][0].get("apiMethod").is_none(),
+        "apiMethod must stay at summary level: {}",
+        bulk["results"][0]
+    );
     let t = ok(
         &e.call(
             "leantime_get_ticket",
@@ -862,6 +899,7 @@ async fn local_e2e_exhaustive() {
         "bulk schedule summary: {}",
         bulk["summary"]
     );
+    assert_api_method(&bulk["summary"], "bulk_schedule summary");
     let t = ok(
         &e.call(
             "leantime_get_ticket",

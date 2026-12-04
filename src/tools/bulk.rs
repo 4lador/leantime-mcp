@@ -17,6 +17,47 @@ fn bulk_summary(results: Vec<Value>) -> Value {
     json!({ "summary": { "total": total, "created": created, "failed": total - created }, "results": results })
 }
 
+/// Records one successful write's route, tracking mid-batch divergence.
+/// The capability memo makes every write of a batch share one route —
+/// EXCEPT when the self-heal (SPEC-011) flips Legacy→Modern because the
+/// instance was upgraded while the batch ran. The summary must never
+/// report one route when two were used.
+fn record_route(wrote: &mut Option<&'static str>, mixed: &mut bool, api_method: &'static str) {
+    match *wrote {
+        None => *wrote = Some(api_method),
+        Some(m) if m == api_method => {}
+        Some(_) => *mixed = true,
+    }
+}
+
+/// Summary tail shared by both bulk patch tools: `apiMethod` at summary
+/// level (never per item), with an explicit `from->to` marker plus a
+/// warnings entry when the batch switched routes mid-flight; empty items
+/// (all-failed batch) carry no apiMethod at all.
+fn summary_route_and_warnings(
+    summary: &mut Value,
+    wrote: Option<&'static str>,
+    mixed: bool,
+    mut warnings: Vec<Value>,
+) {
+    if let Some(m) = wrote {
+        summary["summary"]["apiMethod"] = json!(if mixed {
+            format!("{m}->tickets.patchTicket")
+        } else {
+            m.to_string()
+        });
+    }
+    if mixed {
+        warnings.push(json!({
+            "field": "apiMethod",
+            "reason": "route switched mid-batch — items before the switch wrote via tickets.patch, the rest via tickets.patchTicket (instance upgraded while the batch ran)",
+        }));
+    }
+    if !warnings.is_empty() {
+        summary["warnings"] = Value::Array(warnings);
+    }
+}
+
 fn check_batch_len(len: usize) -> Result<(), String> {
     if len == 0 {
         return Err("Batch must contain at least 1 item.".into());
@@ -54,6 +95,27 @@ fn build_create_payload(pid_num: &Value, t: &Value) -> Value {
         v["sprint"] = x.clone();
     }
     v
+}
+
+/// Extract the new-ticket id from an addTicket response.
+///
+/// Wire shapes verified on real instances: 3.7.3 wraps the scalar service
+/// return in a single-element array (`["42"]` — the Jsonrpc `settype`
+/// quirk), 3.13.2 returns the bare id (`42`, or `"42"` as a string).
+/// Returns `None` when the body carries no usable id — Leantime soft
+/// errors, booleans, containers with != 1 element — so the caller can
+/// surface the RAW body: a create that succeeded but whose id could not
+/// be parsed must never masquerade as a clean failure row without its
+/// evidence.
+fn created_id(v: &Value) -> Option<&Value> {
+    let effective = match v {
+        Value::Array(a) if a.len() == 1 => &a[0],
+        _ => v,
+    };
+    match effective {
+        Value::Number(_) | Value::String(_) => Some(effective),
+        _ => None,
+    }
 }
 
 fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> + Send>> {
@@ -172,14 +234,20 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
 
             match c.call("tickets.addTicket", json!({ "values": v })).await {
                 Ok(r) => {
-                    if let Some(id) = r.as_array().and_then(|x| x.first()) {
+                    if let Some(id) = created_id(&r) {
                         let id_str = match id {
                             Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
                         results.push(json!({ "index": i + 1, "ok": true, "id": id_str }));
+                    } else if is_leantime_error(&r) {
+                        results.push(
+                            json!({ "index": i + 1, "ok": false, "error": leantime_error_msg(&r) }),
+                        );
                     } else {
-                        results.push(json!({ "index": i + 1, "ok": false, "error": "unexpected API response" }));
+                        results.push(
+                            json!({ "index": i + 1, "ok": false, "error": format!("unexpected API response: {r}") }),
+                        );
                     }
                 }
                 Err(e) => {
@@ -325,6 +393,8 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
         }
 
         let mut results = Vec::new();
+        let mut wrote_method: Option<&'static str> = None;
+        let mut mixed_route = false;
         for (i, u) in updates.iter().enumerate() {
             let tid = match u.get("ticketId") {
                 Some(Value::String(s)) => s.clone(),
@@ -337,11 +407,12 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
                 results.push(json!({ "index": i + 1, "ok": false, "id": tid, "error": "no fields to update" }));
                 continue;
             }
-            match c
-                .call("tickets.patch", json!({ "id": tid, "params": ch }))
-                .await
-            {
-                Ok(r) => {
+            match c.patch_ticket_compat(&tid, ch).await {
+                Ok((r, api_method)) => {
+                    // One route per batch, EXCEPT a mid-batch self-heal
+                    // (instance upgraded while the batch ran) — tracked,
+                    // and the summary reports the switch explicitly.
+                    record_route(&mut wrote_method, &mut mixed_route, api_method);
                     let ok = mutation_ok(&r);
                     results.push(json!({ "index": i + 1, "ok": ok, "id": tid }));
                 }
@@ -351,9 +422,11 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
             }
         }
         let mut summary = bulk_summary(results);
+        let mut warnings = Vec::new();
         if let Some(w) = batch_timeout_warning(updates.len(), c.rate_limit()) {
-            summary["warnings"] = json!(vec![w]);
+            warnings.push(json!(w));
         }
+        summary_route_and_warnings(&mut summary, wrote_method, mixed_route, warnings);
         ok_result(&summary)
     })
 }
@@ -370,6 +443,8 @@ fn h_bulk_schedule(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
             return error_result(&e);
         }
         let mut results = Vec::new();
+        let mut wrote_method: Option<&'static str> = None;
+        let mut mixed_route = false;
         for (i, s) in schedules.iter().enumerate() {
             let tid = match s.get("ticketId") {
                 Some(Value::String(t)) => t.clone(),
@@ -391,11 +466,9 @@ fn h_bulk_schedule(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
                 results.push(json!({ "index": i + 1, "ok": false, "id": tid, "error": "nothing to schedule" }));
                 continue;
             }
-            match c
-                .call("tickets.patch", json!({ "id": tid, "params": ch }))
-                .await
-            {
-                Ok(r) => {
+            match c.patch_ticket_compat(&tid, ch).await {
+                Ok((r, api_method)) => {
+                    record_route(&mut wrote_method, &mut mixed_route, api_method);
                     let ok = mutation_ok(&r);
                     results.push(json!({ "index": i + 1, "ok": ok, "id": tid }));
                 }
@@ -405,11 +478,13 @@ fn h_bulk_schedule(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
             }
         }
         let mut summary = bulk_summary(results);
+        let mut warnings = Vec::new();
         // No dry-run phase on this tool — the execution envelope is the
         // only place the timeout warning can live.
         if let Some(w) = batch_timeout_warning(schedules.len(), c.rate_limit()) {
-            summary["warnings"] = json!(vec![w]);
+            warnings.push(json!(w));
         }
+        summary_route_and_warnings(&mut summary, wrote_method, mixed_route, warnings);
         ok_result(&summary)
     })
 }
