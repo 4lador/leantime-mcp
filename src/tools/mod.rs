@@ -11,6 +11,10 @@ mod projects;
 mod shared;
 mod sprints;
 mod tickets;
+
+/// SPEC-012: the only `shared` item needed OUTSIDE the tools module tree
+/// (by `restore.rs`) — re-exported instead of making `mod shared` public.
+pub(crate) use shared::created_id;
 mod timesheets;
 mod users;
 

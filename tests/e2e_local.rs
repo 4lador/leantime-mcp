@@ -1087,3 +1087,258 @@ async fn local_e2e_exhaustive() {
     std::env::set_var("LEANTIME_MCP_DESTRUCTIVE_POLICY", "ask");
     println!("✓ e2e exhaustive: all sections green");
 }
+
+/// SPEC-012 — restore roundtrip against the REAL instance: create source
+/// content (milestone → ticket → subtask → comment), CLI backup, CLI
+/// restore, then verify on the restored project that ids were actually
+/// remapped (never `""`) and the content re-reads correctly. This is the
+/// test that would have caught the bare-id regression on ≥ v3.8.0 — and
+/// the three contract jobs (3.7.3 / 3.13.2 / latest) now keep both wire
+/// shapes covered forever.
+#[tokio::test]
+async fn restore_roundtrip_remaps_ids_and_persists() {
+    if std::env::var("LEANTIME_E2E").ok().as_deref() != Some("local") {
+        eprintln!("  ⚠ SKIPPED: set LEANTIME_E2E=local (+ LEANTIME_URL, LEANTIME_API_KEY) to run");
+        return;
+    }
+    let url = std::env::var("LEANTIME_URL").expect("LEANTIME_URL");
+    let key = std::env::var("LEANTIME_API_KEY").expect("LEANTIME_API_KEY");
+    let ts = jiff::Timestamp::now().as_millisecond();
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_leantmcp"));
+
+    let mut e = E2e::new(&url, &key);
+
+    // ================================================================ source content
+    println!("— restore roundtrip: source content");
+    let r = e
+        .call(
+            "leantime_create_project",
+            json!({"name": format!("e2e-restore-src-{}", ts), "clientId": "1"}),
+        )
+        .await;
+    let src_pid = e.capture(
+        "projects",
+        ok(&r, "create_restore_source").parsed["id"].clone(),
+    );
+    e.projects.push(src_pid.clone());
+
+    let mid = e.capture(
+        "tickets",
+        ok(
+            &e.call(
+                "leantime_create_milestone",
+                json!({"projectId": src_pid, "headline": "Jalon restore e2e", "editorId": "1"}),
+            )
+            .await,
+            "create_restore_milestone",
+        )
+        .parsed["id"]
+            .clone(),
+    );
+    let tid = e.capture(
+        "tickets",
+        ok(
+            &e.call(
+                "leantime_create_ticket",
+                json!({
+                    "projectId": src_pid, "headline": "Ticket restore e2e",
+                    "milestoneId": mid, "editorId": "1",
+                }),
+            )
+            .await,
+            "create_restore_ticket",
+        )
+        .parsed["id"]
+            .clone(),
+    );
+    let sid = e.capture(
+        "tickets",
+        ok(
+            &e.call(
+                "leantime_create_ticket",
+                json!({
+                    "projectId": src_pid, "headline": "Sous-tâche restore e2e",
+                    "dependingTicketId": tid, "unassigned": true,
+                }),
+            )
+            .await,
+            "create_restore_subtask",
+        )
+        .parsed["id"]
+            .clone(),
+    );
+    ok(
+        &e.call(
+            "leantime_add_comment",
+            json!({"ticketId": tid, "text": "Commentaire **restore** e2e"}),
+        )
+        .await,
+        "add_restore_comment",
+    );
+    println!(
+        "  source: project={} milestone={} ticket={} subtask={}",
+        src_pid, mid, tid, sid
+    );
+
+    // ================================================================ backup via CLI
+    println!("— restore roundtrip: backup");
+    let outdir = std::env::temp_dir().join(format!("leantmcp-e2e-restore-{}", ts));
+    std::fs::create_dir_all(&outdir).expect("backup outdir");
+    let out = tokio::process::Command::new(&bin)
+        .args(["backup", "--project", &src_pid, "--full", "--output"])
+        .arg(&outdir)
+        .env("LEANTIME_URL", &url)
+        .env("LEANTIME_API_KEY", &key)
+        .output()
+        .await
+        .expect("run leantmcp backup");
+    assert!(
+        out.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut backups: Vec<std::path::PathBuf> = std::fs::read_dir(&outdir)
+        .expect("read outdir")
+        .filter_map(|e| e.ok().map(|p| p.path()))
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(backups.len(), 1, "expected exactly one backup file");
+    let backup = backups.swap_remove(0);
+    println!("  backup: {}", backup.display());
+
+    // ================================================================ restore via CLI
+    println!("— restore roundtrip: restore");
+    let out = tokio::process::Command::new(&bin)
+        .args(["restore"])
+        .arg(&backup)
+        .arg("--confirm")
+        .env("LEANTIME_URL", &url)
+        .env("LEANTIME_API_KEY", &key)
+        .stdin(std::process::Stdio::null()) // a status-gap prompt must fail, never hang
+        .output()
+        .await
+        .expect("run leantmcp restore");
+    assert!(
+        out.status.success(),
+        "restore failed: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let manifest_path = backup.with_extension("restore-manifest.json");
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    let new_pid = id_str(&manifest["target"]["projectId"]);
+    assert!(
+        !new_pid.is_empty() && new_pid != "0",
+        "restored project id missing from manifest: {}",
+        manifest
+    );
+    e.projects.push(new_pid.clone()); // hide it on cleanup
+
+    // THE regression assertion: no old→new mapping may carry an empty id.
+    for kind in ["milestones", "sprints", "tickets"] {
+        if let Some(map) = manifest["mapping"][kind].as_object() {
+            for (old, new) in map {
+                let new = new.as_str().unwrap_or("");
+                assert!(
+                    !new.is_empty() && new != "0",
+                    "SPEC-012 regression: mapping {kind} {old} → {new:?} (silent empty id) — manifest: {manifest}"
+                );
+            }
+        }
+    }
+    println!(
+        "  restored into project {} — mappings: {:?}",
+        new_pid, manifest["mapping"]
+    );
+
+    // ================================================================ persistence on the restored project
+    println!("— restore roundtrip: persistence");
+    let milestones = ok(
+        &e.call("leantime_list_milestones", json!({"projectId": new_pid}))
+            .await,
+        "list_milestones_restored",
+    )
+    .parsed
+    .clone();
+    let ms = milestones.as_array().expect("milestones array");
+    assert_eq!(ms.len(), 1, "one milestone restored");
+    let new_mid = id_str(&ms[0]["id"]);
+    assert_eq!(
+        id_str(&manifest["mapping"]["milestones"][&mid]),
+        new_mid,
+        "milestone mapping mismatch"
+    );
+    assert_eq!(ms[0]["headline"], json!("Jalon restore e2e"));
+
+    let tickets = ok(
+        &e.call("leantime_list_tickets", json!({"projectId": new_pid}))
+            .await,
+        "list_tickets_restored",
+    )
+    .parsed
+    .clone();
+    let tickets = tickets.as_array().expect("tickets array");
+    // list_tickets includes the milestone row (a milestone IS a ticket row
+    // in Leantime) — filter it: ticket + subtask must be there.
+    let tasks: Vec<&Value> = tickets
+        .iter()
+        .filter(|t| t["type"] != json!("milestone"))
+        .collect();
+    assert_eq!(
+        tasks.len(),
+        2,
+        "ticket + subtask restored, got {}: {:?}",
+        tickets.len(),
+        tickets
+    );
+    let new_tid = id_str(&manifest["mapping"]["tickets"][&tid]);
+    let new_sid = id_str(&manifest["mapping"]["tickets"][&sid]);
+
+    let t = ok(
+        &e.call(
+            "leantime_get_ticket",
+            json!({"projectId": new_pid, "ticketId": new_tid}),
+        )
+        .await,
+        "get_restored_ticket",
+    )
+    .parsed
+    .clone();
+    assert_eq!(t["headline"], json!("Ticket restore e2e"));
+    assert_eq!(
+        id_str(&t["milestoneid"]),
+        new_mid,
+        "restored ticket's milestone ref not remapped to the real new milestone"
+    );
+
+    let s = ok(
+        &e.call(
+            "leantime_get_ticket",
+            json!({"projectId": new_pid, "ticketId": new_sid}),
+        )
+        .await,
+        "get_restored_subtask",
+    )
+    .parsed
+    .clone();
+    assert_eq!(s["headline"], json!("Sous-tâche restore e2e"));
+    assert_eq!(
+        id_str(&s["dependingTicketId"]),
+        new_tid,
+        "restored subtask's parent ref not remapped to the real new ticket"
+    );
+
+    let comments = ok(
+        &e.call("leantime_list_comments", json!({"ticketId": new_tid}))
+            .await,
+        "list_comments_restored",
+    )
+    .parsed
+    .clone();
+    let n_comments = comments.as_array().map(|a| a.len()).unwrap_or(0);
+    assert!(n_comments >= 1, "comment not restored (got {n_comments})");
+
+    println!("✓ restore roundtrip: ids remapped, content persisted — all green");
+}

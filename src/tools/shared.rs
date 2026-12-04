@@ -271,6 +271,24 @@ pub(super) fn leantime_error_msg(v: &Value) -> String {
         .to_string()
 }
 
+/// Extract the newly created entity's id from an `addTicket`/`addProject`
+/// response, tolerating BOTH wire shapes: bare scalar id on Leantime ≥
+/// v3.8.0 (the Jsonrpc `settype` scalar-wrap removal — commit `0ab8dab0`)
+/// and the single-element array wrap on ≤ v3.7.3 (SPEC-012). Anything
+/// else (soft error `{msg, type}`, empty container, missing id) is
+/// `None` — the caller must treat that as a FAILED creation with the raw
+/// response surfaced, never as a silent empty id.
+pub(crate) fn created_id(v: &Value) -> Option<&Value> {
+    let effective = match v {
+        Value::Array(a) if a.len() == 1 => &a[0],
+        _ => v,
+    };
+    match effective {
+        Value::Number(_) | Value::String(_) => Some(effective),
+        _ => None,
+    }
+}
+
 /// Interpret a mutation response as success/failure.
 ///
 /// Leantime's JSON-RPC controller (`app/Domain/Api/Controllers/Jsonrpc.php`)

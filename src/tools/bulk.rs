@@ -107,17 +107,6 @@ fn build_create_payload(pid_num: &Value, t: &Value) -> Value {
 /// surface the RAW body: a create that succeeded but whose id could not
 /// be parsed must never masquerade as a clean failure row without its
 /// evidence.
-fn created_id(v: &Value) -> Option<&Value> {
-    let effective = match v {
-        Value::Array(a) if a.len() == 1 => &a[0],
-        _ => v,
-    };
-    match effective {
-        Value::Number(_) | Value::String(_) => Some(effective),
-        _ => None,
-    }
-}
-
 fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> + Send>> {
     Box::pin(async move {
         let mut c = cl.lock().await;
