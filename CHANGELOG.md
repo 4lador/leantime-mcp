@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Hermes Agent integration guide** ([docs/hermes.md](docs/hermes.md)): Hermes Agent (NousResearch) consumes leantime-mcp as a standard stdio MCP server — no server changes needed. Validated live (Hermes v0.23.6 / leantime-mcp 2.10.2 / Leantime 3.13.2): handshake + 43 tools via `hermes mcp test`, one-shot agent flows (list projects, create → update ticket verified by direct re-read, bulk create with `idempotencyKey` — 3 tickets in 5.7 s). The guide covers the recommended config (`supports_parallel_tool_calls: false`, `single_instance` when keyring-backed, `tools.exclude` for observer agents), secret handling (Hermes's safe env baseline does NOT inherit the leantime keyring), multi-instance setups, and rate-limit/chunking guidance.
+
 ## v2.10.2 — 2026-12-04
 
 ### Fixed
