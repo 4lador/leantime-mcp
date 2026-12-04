@@ -5,6 +5,10 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # Manual runs — e.g. validating a branch whose pull_request events are
+  # not firing (observed on this repo: PR #1, Dec 2026), or re-running the
+  # contract matrix without pushing. `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
 
 permissions:
   contents: read
