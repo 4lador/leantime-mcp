@@ -823,6 +823,161 @@ async fn create_ticket_normalizes_array_id_and_keeps_string_project_id() {
     add.assert();
 }
 
+// SPEC-012 — `addTicket` id-shape tolerance per site (the ≤ v3.7.3 wrapped
+// shape above stays the regression base; these cover the ≥ v3.8.0 BARE id
+// shapes and the no-id failure path).
+
+/// Modern instances (≥ v3.8.0) answer `addTicket` with the bare id.
+#[tokio::test]
+async fn create_ticket_accepts_bare_id_shape_modern_leantime() {
+    let mut server = Server::new_async().await;
+    let _users = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(
+            json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
+        ))
+        .create_async()
+        .await;
+    let add = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.addTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!(42)))
+        .create_async()
+        .await;
+
+    let r = call(
+        "leantime_create_ticket",
+        json!({"projectId": "4", "headline": "T", "editorId": "1"}),
+        &server.url(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed, json!({"id": 42}));
+    add.assert();
+}
+
+/// Bare STRING id — also a real modern shape (PHP loose ids over JSON-RPC).
+#[tokio::test]
+async fn create_ticket_accepts_bare_string_id_shape() {
+    let mut server = Server::new_async().await;
+    let _users = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(
+            json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
+        ))
+        .create_async()
+        .await;
+    let add = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.addTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!("43")))
+        .create_async()
+        .await;
+
+    let r = call(
+        "leantime_create_ticket",
+        json!({"projectId": "4", "headline": "T", "editorId": "1"}),
+        &server.url(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed, json!({"id": "43"}));
+    add.assert();
+}
+
+/// A response with NO extractable id is a FAILED creation — the raw
+/// response surfaces as an error envelope, never as a silent empty id.
+/// (Soft errors `{msg, type}` are caught earlier by the existing
+/// `is_leantime_error` path and surface their msg — unchanged.)
+#[tokio::test]
+async fn create_ticket_body_without_id_is_an_error() {
+    let mut server = Server::new_async().await;
+    let _users = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(
+            json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
+        ))
+        .create_async()
+        .await;
+    let add = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.addTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!({"unexpected": "shape"})))
+        .create_async()
+        .await;
+
+    let r = call(
+        "leantime_create_ticket",
+        json!({"projectId": "4", "headline": "T", "editorId": "1"}),
+        &server.url(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(is_err, "expected an error envelope: {:?}", parsed);
+    let text = parsed.as_str().unwrap_or_default();
+    assert!(text.contains("addTicket returned no usable id"), "{}", text);
+    assert!(text.contains("raw response"), "{}", text);
+    assert!(text.contains("unexpected"), "{}", text);
+    add.assert();
+}
+
+/// `create_milestone` shares the parsing path — bare-id shape covered per
+/// site (the milestone id feeds dependent tickets' `milestoneid` refs).
+#[tokio::test]
+async fn create_milestone_accepts_bare_id_shape_modern_leantime() {
+    let mut server = Server::new_async().await;
+    let _users = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(
+            json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
+        ))
+        .create_async()
+        .await;
+    let add = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.addTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!(77)))
+        .create_async()
+        .await;
+
+    let r = call(
+        "leantime_create_milestone",
+        json!({"projectId": "4", "headline": "M", "editorId": "1"}),
+        &server.url(),
+    )
+    .await;
+    let (is_err, parsed) = parse(&r);
+    assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed, json!({"id": 77}));
+    add.assert();
+}
+
 // ---------------------------------------------------------------- destructive policy matrix
 
 #[tokio::test]

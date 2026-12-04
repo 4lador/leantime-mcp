@@ -261,7 +261,16 @@ fn h_create_ticket(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
                 if is_leantime_error(&r) {
                     return error_result(&leantime_error_msg(&r));
                 }
-                let id = r.as_array().and_then(|x| x.first()).cloned().unwrap_or(r);
+                // SPEC-012: bare id on ≥ v3.8.0, array-wrapped on ≤ v3.7.3 —
+                // no id at all is a failed creation, surfaced with the raw body.
+                let id = match created_id(&r) {
+                    Some(x) => x.clone(),
+                    None => {
+                        return error_result(&format!(
+                            "addTicket returned no usable id — raw response: {r}"
+                        ))
+                    }
+                };
                 let result = json!({ "id": id });
                 if let Some(w) = idempotency_note(&c, idem_key, "leantime_create_ticket", &result) {
                     let mut warned = result;

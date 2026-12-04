@@ -271,3 +271,43 @@ fn build_mapping_no_type_match_still_returns_none() {
         "no match → gap → interactive resolution needed"
     );
 }
+
+// ------------------------------------------------------- SPEC-012 id parsing
+
+/// `new_entity_id` accepts BOTH wire shapes: the bare id Leantime ≥ v3.8.0
+/// answers (scalar-wrap removal, commit `0ab8dab0`) and the ≤ v3.7.3
+/// single-element array wrap — ints and strings.
+#[test]
+fn new_entity_id_accepts_bare_and_wrapped_shapes() {
+    assert_eq!(new_entity_id("7", &json!(42)), Ok("42".to_string()));
+    assert_eq!(new_entity_id("7", &json!("42")), Ok("42".to_string()));
+    assert_eq!(new_entity_id("7", &json!([42])), Ok("42".to_string()));
+    assert_eq!(new_entity_id("7", &json!(["42"])), Ok("42".to_string()));
+}
+
+/// A soft error (`{msg, type: "error"}`) carries no id → FAILED creation,
+/// and the failure message surfaces the Leantime msg, never an empty id.
+#[test]
+fn new_entity_id_rejects_soft_error_and_surfaces_msg() {
+    let e = new_entity_id(
+        "9",
+        &json!({"msg": "notifications.ticket_save_error_no_access", "type": "error"}),
+    )
+    .unwrap_err();
+    assert!(e.contains("9"), "{}", e);
+    assert!(e.contains("addTicket returned no id"), "{}", e);
+    assert!(e.contains("ticket_save_error_no_access"), "{}", e);
+}
+
+/// Any other id-less body fails with the raw response inline — the
+/// pre-fix behavior (empty string mapping) is what corrupted manifests.
+#[test]
+fn new_entity_id_rejects_unparseable_body_with_raw_response() {
+    let e = new_entity_id("3", &json!({"unexpected": "shape"})).unwrap_err();
+    assert!(e.contains("raw response"), "{}", e);
+    assert!(e.contains("unexpected"), "{}", e);
+    // And the OLD failure mode — silently returning "" — is gone:
+    // a failed creation can never yield Ok("") again.
+    assert!(new_entity_id("3", &json!([])).is_err());
+    assert!(new_entity_id("3", &json!({"id": {"nested": true}})).is_err());
+}
