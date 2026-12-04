@@ -109,6 +109,14 @@ async fn main() {
                             .help("Pin a keyring instance profile (bare command + LEANTIME_INSTANCE env)"))
                         .arg(Arg::new("name").long("name").value_name("SERVER")
                             .help("Server name in the config (default: leantime)")),
+                )
+                .subcommand(
+                    Command::new("hermes")
+                        .about("Hermes Agent (~/.hermes/config.yaml — global only; an existing config is never rewritten)")
+                        .arg(Arg::new("instance").long("instance").value_name("PROFILE")
+                            .help("Pin a keyring instance profile (bare command + LEANTIME_INSTANCE env)"))
+                        .arg(Arg::new("name").long("name").value_name("SERVER")
+                            .help("Server name in the config (default: leantime)")),
                 ),
         )
         .subcommand(
@@ -627,11 +635,21 @@ fn handle_instance(sub: &clap::ArgMatches) {
     }
 }
 
+// try_get_one, not get_one: not every harness subcommand defines every
+// arg (hermes and claude-desktop have no --scope) — get_one panics on an
+// undefined id in debug/test builds while silently returning None in
+// release, hiding exactly this kind of bug.
 fn handle_setup(sub: &clap::ArgMatches) {
     let (harness_name, args) = sub.subcommand().unwrap_or(("opencode", sub)); // bare `leantmcp setup` = opencode global
+    let opt = |id: &str| {
+        args.try_get_one::<String>(id)
+            .ok()
+            .flatten()
+            .map(|s| s.as_str())
+    };
     let opts = harness::SetupOptions {
-        scope: args.get_one::<String>("scope").map(|s| s.as_str()),
-        instance: args.get_one::<String>("instance").map(|s| s.as_str()),
+        scope: opt("scope"),
+        instance: opt("instance"),
         name: args.get_one::<String>("name").map(|s| s.as_str()),
     };
     match harness::setup_harness(harness_name, &opts) {

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Hermes Agent support — `leantmcp setup hermes`**: Hermes Agent (NousResearch) consumes leantime-mcp as a standard stdio MCP server, and the setup generator now writes its config like every other harness (`~/.hermes/config.yaml`, bare command, no credentials). Safety by construction: an existing config is NEVER rewritten (live user YAML would lose its comments to a naive dump) — the exact block is printed for manual insertion plus the `hermes mcp add` equivalent; a missing file gets a minimal 0600 config. The keyring-first pattern (bare command, zero secrets in Hermes) is validated live: Hermes v0.23.6 × leantime-mcp 2.10.2 × Leantime 3.13.2 — `hermes mcp test` exit 0 with all 43 tools, one-shot agent flows (list / create → update verified by direct re-read / bulk with `idempotencyKey` in 5.7 s). `docs/harness-setup.md` restructured with a per-harness nav and a Hermes section (recommended settings: parallel tool calls off, `single_instance` when keyring-shared, `tools.exclude` for observer agents, ≤ 10-item bulk chunks with `idempotencyKey`).
+
 ## v2.10.2 — 2026-12-04
 
 ### Fixed
