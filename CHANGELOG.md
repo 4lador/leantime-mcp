@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.10.3 — 2026-12-06
 
 > 🙏 **Crédit downstream** : l'incompatibilité `tickets.patch` ci-dessous a
 > été mise en évidence par le **testing d'intégration de
