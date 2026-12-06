@@ -375,8 +375,31 @@ async fn rpc_roundtrip(
     };
 
     if let Some(err) = json.get("error") {
+        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+        // SPEC-014: a -32601 refusal is a CAPABILITY signal — the SPEC-011
+        // route fallback and the self-heal flip both trust it. Before it can
+        // act as one, require a well-formed JSON-RPC 2.0 error response:
+        // jsonrpc "2.0", an error with no sibling result, and a non-null
+        // id. A response failing this is parsed garbage, not a capability
+        // answer — surfaced as ApiError::Parse (propagated; never memoized,
+        // never a fallback trigger).
+        //
+        // Deviation from SPEC-014 as written: strict id-equality against
+        // the request id protects a multiplexed transport; this client is
+        // strictly sequential (one POST per call, response paired by the
+        // transport), so requiring id PRESENCE is the meaningful check
+        // here. Revisit if the transport is ever pipelined.
+        if code == -32601
+            && (json.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0")
+                || json.get("result").is_some()
+                || json.get("id").map(Value::is_null).unwrap_or(true))
+        {
+            return RoundTrip::Fail(ApiError::Parse(
+                "Invalid method rejection response (uncorrelated JSON-RPC error)".into(),
+            ));
+        }
         return RoundTrip::Fail(ApiError::Rpc {
-            code: err.get("code").and_then(|c| c.as_i64()).unwrap_or(0),
+            code,
             message: err
                 .get("message")
                 .and_then(|m| m.as_str())

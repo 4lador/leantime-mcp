@@ -977,3 +977,105 @@ async fn progress_sink_receives_stall_and_step_notifications() {
     assert!(client.call("tickets.getAll", json!({})).await.is_ok());
     assert!(rx.try_recv().is_err());
 }
+
+// ---- SPEC-014: -32601 correlation gate ----
+// A -32601 refusal is a CAPABILITY signal (route fallback + self-heal trust
+// it). The gate requires a well-formed JSON-RPC 2.0 error response: jsonrpc
+// "2.0", error with no sibling result, non-null id. Everything else is
+// parsed garbage — ApiError::Parse, propagated, never a fallback trigger.
+
+use leantmcp::client::ApiError;
+
+#[tokio::test]
+async fn method_rejection_with_wrong_jsonrpc_version_is_parse_error() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(
+            r#"{"jsonrpc":"1.0","error":{"code":-32601,"message":"Method not found"},"id":1}"#,
+        )
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "key");
+    let r = client.call("tickets.patchTicket", json!({"id": 1})).await;
+    match r {
+        Err(ApiError::Parse(msg)) => assert!(msg.contains("uncorrelated"), "{}", msg),
+        other => panic!("expected Parse error, got {:?}", other.err()),
+    }
+    m.assert();
+}
+
+#[tokio::test]
+async fn method_rejection_with_result_sibling_is_parse_error() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(
+            r#"{"jsonrpc":"2.0","result":42,"error":{"code":-32601,"message":"Method not found"},"id":1}"#,
+        )
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "key");
+    let r = client.call("tickets.patchTicket", json!({"id": 1})).await;
+    match r {
+        Err(ApiError::Parse(msg)) => assert!(msg.contains("uncorrelated"), "{}", msg),
+        other => panic!("expected Parse error, got {:?}", other.err()),
+    }
+    m.assert();
+}
+
+#[tokio::test]
+async fn method_rejection_with_null_id_is_parse_error() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(
+            r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":null}"#,
+        )
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "key");
+    let r = client.call("tickets.patchTicket", json!({"id": 1})).await;
+    match r {
+        Err(ApiError::Parse(msg)) => assert!(msg.contains("uncorrelated"), "{}", msg),
+        other => panic!("expected Parse error, got {:?}", other.err()),
+    }
+    m.assert();
+}
+
+/// Control: a WELL-FORMED correlated -32601 refusal keeps flowing as
+/// ApiError::Rpc — the capability signal the SPEC-011 negotiation needs.
+#[tokio::test]
+async fn method_rejection_correlated_still_surfaces_as_rpc_error() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(
+            r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found","data":"Method doesn't exist: patchTicket"},"id":1}"#,
+        )
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "key");
+    let r = client.call("tickets.patchTicket", json!({"id": 1})).await;
+    match r {
+        Err(ApiError::Rpc {
+            code,
+            message,
+            data,
+        }) => {
+            assert_eq!(code, -32601);
+            assert_eq!(message, "Method not found");
+            assert!(data.contains("patchTicket"), "{}", data);
+        }
+        other => panic!("expected Rpc error, got {:?}", other.err()),
+    }
+    m.assert();
+}
