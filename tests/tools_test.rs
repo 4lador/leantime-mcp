@@ -3839,6 +3839,63 @@ async fn update_ticket_legacy_other_32601_propagates_without_flip() {
     patched_ticket_write.assert(); // zero patchTicket writes — never flipped
 }
 
+/// SPEC-014 — an UNCORRELATED -32601 refusal (jsonrpc "1.0": parsed
+/// garbage, not a capability answer) on the probe path must NOT trigger the
+/// legacy fallback, must NOT be memoized, and must propagate. The second
+/// update re-probes (proving nothing was memorized from garbage).
+#[tokio::test]
+async fn update_ticket_uncorrelated_rejection_propagates_without_fallback_or_memo() {
+    let mut server = Server::new_async().await;
+    let url = server.url();
+    update_ticket_read_mocks(
+        &mut server,
+        json!({"id": "9", "projectId": "3", "headline": "Old", "status": "3"}),
+    )
+    .await;
+    let probe = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(
+            r#"{"jsonrpc":"1.0","error":{"code":-32601,"message":"Method not found","data":"Method doesn't exist: patchTicket"},"id":1}"#,
+        )
+        .expect(2) // re-probed on the second update — garbage is never memoized
+        .create_async()
+        .await;
+    let fallback = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+        ))
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(rpc_ok(json!([true])))
+        .expect(0) // a fallback on parsed garbage must never happen
+        .create_async()
+        .await;
+
+    let tool = get_tool("leantime_update_ticket");
+    let client: ClientRef = std::sync::Arc::new(tokio::sync::Mutex::new(LeantimeClient::new(
+        &url, "test-key",
+    )));
+    for headline in ["First", "Second"] {
+        let r = (tool.handler)(
+            json!({"ticketId": "9", "headline": headline}),
+            client.clone(),
+        )
+        .await;
+        let (is_err, text) = parse(&r);
+        assert!(is_err, "expected propagation: {:?}", text);
+        let text = text.as_str().unwrap_or_default();
+        assert!(text.contains("uncorrelated"), "{}", text);
+    }
+    probe.assert(); // both updates re-probed — no memo from parsed garbage
+    fallback.assert(); // zero legacy writes — no fallback on garbage
+}
+
 /// A business-level Rpc error (ValidationException shape) is an answer from
 /// a WORKING route: it surfaces as error_result, never falls back, and is
 /// never memoized — the next call probes again.
