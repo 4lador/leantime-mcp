@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.10.5 — 2026-12-11
+
+### Fixed
+
+- **Harness config paths resolved per OS — `setup opencode` wrote to a path opencode has never read (every OS), `setup hermes` broke on native Windows (SPEC-019, caught live on the test machine right after v2.10.4)**. opencode's documented global location is `~/.config/opencode/opencode.json` on every platform — Windows included (`%USERPROFILE%\.config\opencode`, `XDG_CONFIG_HOME` honoured); the home `~/.opencode/` folder is a *project*-level location (agents/, commands/, plugins/) that the global lookup never touches. ≤ 2.10.4 wrote there, so the server was never visible to opencode after setup. Hermes Agent on native Windows reads `%LOCALAPPDATA%\hermes\config.yaml`, not `~/.hermes/` — per the official guide and third-party integration docs that warn about exactly this trap; ≤ 2.10.4 always wrote `~/.hermes/`. Both paths now resolve per OS (`HERMES_HOME` and `XDG_CONFIG_HOME` honoured, `CODEX_HOME` added for codex to match the official CLI), setups warn when a stray ≤ 2.10.4 config is found at a dead path (never deleted, never merged silently), and the README/docs/CLI help state the real locations. Cursor, Claude Desktop and Claude Code audited — already correct.
+
 ## v2.10.4 — 2026-12-11
 
 ### Fixed
