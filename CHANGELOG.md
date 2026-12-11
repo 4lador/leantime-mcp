@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Windows installer: the README one-liner now works on Windows PowerShell 5.1 and actually applies the PATH** (SPEC-017, reproduced on a real Windows machine 2026-12-11). Two stacked failures: under PS 5.1 the installer crashed before any download — `[Runtime.InteropServices.RuntimeInformation]::OSArchitecture` does not resolve on .NET Framework < 4.7.1, so arch detection now uses the OS-provided `$env:PROCESSOR_ARCHITECTURE` (with the WOW64 `PROCESSOR_ARCHITEW6432` fallback), identical under 5.1 and 7+; and under any PowerShell the PATH instruction was only *printed*, never executed — a follow-up `leantmcp setup global` failed with "not recognized", and copying the printed command did not help the current session (a running shell never re-reads the User PATH). The installer now writes the install dir into the user PATH through the registry API (value kind preserved — `[Environment]::SetEnvironmentVariable` would rewrite it as REG_SZ and break `%VAR%` entries), broadcasts `WM_SETTINGCHANGE` so taskbar-launched terminals pick it up without a sign-out, and appends to the current session's `$env:Path`, making the one-liner work end-to-end in the same window; registry failure degrades to printing the manual command. A TLS 1.2 guard covers PS 5.1 stacks still negotiating 1.0/1.1 against GitHub. Delivered on main only: installers are fetched from raw main, the released binary is unchanged.
+
 ## v2.10.3 — 2026-12-06
 
 > 🙏 **Crédit downstream** : l'incompatibilité `tickets.patch` ci-dessous a
