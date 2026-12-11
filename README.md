@@ -93,7 +93,7 @@ Your Leantime API key: **My Account → API Keys → Generate** on your instance
 
 | Harness | Default scope | Config file |
 |---|---|---|
-| opencode | global | `~/.opencode/opencode.json` |
+| opencode | global | `~/.config/opencode/opencode.json` (every OS — Windows included) |
 | Claude Code | **project** | `./.mcp.json` |
 | Claude Desktop | global | `claude_desktop_config.json` (path per OS) |
 | Cursor | global | `~/.cursor/mcp.json` |

@@ -120,19 +120,49 @@ pub fn cursor_config_path() -> PathBuf {
     config::home_dir().join(".cursor/mcp.json")
 }
 
-/// `~/.codex/config.toml`.
+/// `~/.codex/config.toml` on every OS (Windows: `%USERPROFILE%\.codex\config.toml`).
+/// `CODEX_HOME` relocates the home — the Codex CLI honours it too (its
+/// `find_codex_home` requires the directory to exist; we only resolve).
 pub fn codex_config_path() -> PathBuf {
-    config::home_dir().join(".codex/config.toml")
+    match non_empty_env("CODEX_HOME") {
+        Some(home) => PathBuf::from(home).join("config.toml"),
+        None => config::home_dir().join(".codex/config.toml"),
+    }
 }
 
-/// `~/.hermes/config.yaml`.
+/// Hermes Agent config — per documented locations (hermes-agent.ai, "Where
+/// Hermes reads it from"): `~/.hermes/config.yaml` on macOS/Linux/WSL2,
+/// `%LOCALAPPDATA%\hermes\config.yaml` on NATIVE Windows; `HERMES_HOME`
+/// overrides everywhere. SPEC-019: ≤ 2.10.4 always returned `~/.hermes/…`,
+/// which native Windows Hermes never reads (file written, `hermes mcp list`
+/// empty — reproduced on the SPEC-017 test machine).
 pub fn hermes_config_path() -> PathBuf {
+    if let Some(home) = non_empty_env("HERMES_HOME") {
+        return PathBuf::from(home).join("config.yaml");
+    }
+    if cfg!(target_os = "windows") {
+        // LOCALAPPDATA is standard in every real Windows session; the
+        // home-relative fallback is purely defensive.
+        return match non_empty_env("LOCALAPPDATA") {
+            Some(local) => PathBuf::from(local).join("hermes/config.yaml"),
+            None => config::home_dir().join("AppData/Local/hermes/config.yaml"),
+        };
+    }
     config::home_dir().join(".hermes/config.yaml")
 }
 
-/// `~/.opencode/opencode.json`.
+/// `~/.config/opencode/opencode.json` — on EVERY OS, Windows included
+/// (opencode.ai/docs/config: `~/.config/opencode/opencode.json` heads the
+/// precedence chain; Windows: `%USERPROFILE%\.config\opencode\`;
+/// `XDG_CONFIG_HOME` is honoured by opencode itself). The home `~/.opencode/`
+/// folder is a PROJECT-level location (agents/, commands/, plugins/) — it is
+/// NOT part of opencode's global lookup. SPEC-019: ≤ 2.10.4 wrote there, so
+/// opencode never saw the server (stray files warn — `opencode_legacy_note`).
 pub fn opencode_global_path() -> PathBuf {
-    config::home_dir().join(".opencode/opencode.json")
+    if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("opencode/opencode.json");
+    }
+    config::home_dir().join(".config/opencode/opencode.json")
 }
 
 /// `./opencode.json` (current directory).
@@ -140,6 +170,38 @@ pub fn opencode_project_path() -> PathBuf {
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("opencode.json")
+}
+
+/// Env var set to a non-empty value (empty-string states happen on Windows).
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// SPEC-019: ≤ 2.10.4 wrote the opencode global config to
+/// `~/.opencode/opencode.json` — a path opencode has never read. Warn-only:
+/// never deleted, never merged silently.
+fn opencode_legacy_note() -> Option<String> {
+    let legacy = config::home_dir().join(".opencode/opencode.json");
+    if legacy != opencode_global_path() && legacy.exists() {
+        return Some(format!(
+            "\n! Note: found a config at {} — written by leantime-mcp ≤ 2.10.4, but opencode never reads it there (global configs live in ~/.config/opencode/). Check it and delete it.",
+            legacy.display()
+        ));
+    }
+    None
+}
+
+/// SPEC-019: on native Windows, ≤ 2.10.4 wrote `~/.hermes/config.yaml` —
+/// native Hermes only reads `%LOCALAPPDATA%\hermes\`. Warn-only.
+fn hermes_legacy_note() -> Option<String> {
+    let legacy = config::home_dir().join(".hermes/config.yaml");
+    if legacy != hermes_config_path() && legacy.exists() {
+        return Some(format!(
+            "\n! Note: found a config at {} — written by leantime-mcp ≤ 2.10.4, but this Hermes install never reads it there (native Windows reads %LOCALAPPDATA%\\hermes\\). Check it and delete it.",
+            legacy.display()
+        ));
+    }
+    None
 }
 
 // ---------------------------------------------------------------- writers
@@ -291,20 +353,28 @@ pub fn setup_hermes(server_name: &str, pinned: &Option<String>) -> HarnessResult
             if write_private_file(&path, &out).is_err() {
                 return HarnessResult::err(format!("Could not write {}", path.display()));
             }
-            HarnessResult::ok(format!(
+            let mut message = format!(
                 "Written to {} — bare command, no secrets (the binary reads the keyring itself). Start a new Hermes session or run /reload mcp.",
                 path.display()
-            ))
+            );
+            if let Some(note) = hermes_legacy_note() {
+                message.push_str(&note);
+            }
+            HarnessResult::ok(message)
         }
         Ok(content) => {
             // Idempotence guard: an existing entry for this server is left
             // untouched, whoever wrote it (us or hermes mcp add).
             let entry_key = format!("  {server_name}:");
             if content.lines().any(|l| l.trim_end() == entry_key) {
-                return HarnessResult::ok(format!(
+                let mut result = HarnessResult::ok(format!(
                     "{} already declares a '{server_name}' server — left untouched. Start a new session or run /reload mcp to pick it up.",
                     path.display()
                 ));
+                if let Some(note) = hermes_legacy_note() {
+                    result.message.push_str(&note);
+                }
+                return result;
             }
             // Existing file without the entry: never rewrite live user YAML
             // (comments and formatting would be lost) — print the block for
@@ -326,11 +396,15 @@ pub fn setup_hermes(server_name: &str, pinned: &Option<String>) -> HarnessResult
                 "hermes mcp add {server_name} --command {} --args serve",
                 server_command()
             );
-            HarnessResult::ok(format!(
+            let mut result = HarnessResult::ok(format!(
                 "{} exists but was not written (live user configs must not be rewritten).\n\nInsert under 'mcp_servers:' in {}:\n\n{block}\nOr let Hermes merge it safely:\n  {cmd}\nThen verify: hermes mcp test {server_name}",
                 path.display(),
                 path.display()
-            ))
+            ));
+            if let Some(note) = hermes_legacy_note() {
+                result.message.push_str(&note);
+            }
+            result
         }
     }
 }
@@ -379,10 +453,14 @@ pub fn setup_opencode(global: bool, server_name: &str, pinned: &Option<String>) 
         if write_json_0600(&path, &existing).is_err() {
             return HarnessResult::err(format!("Could not write {}", path.display()));
         }
-        return HarnessResult::ok(format!(
+        let mut result = HarnessResult::ok(format!(
             "Written to {} — server {server_name:?} pinned to keyring instance {profile:?}, no secrets.",
             path.display()
         ));
+        if let Some(note) = opencode_legacy_note() {
+            result.message.push_str(&note);
+        }
+        return result;
     }
 
     // Gather URL and key (env > prompt > existing keyring).
@@ -489,6 +567,10 @@ pub fn setup_opencode(global: bool, server_name: &str, pinned: &Option<String>) 
             // let the command through.
             if global { "" } else { " opencode --scope project" }
         ));
+    }
+
+    if let Some(note) = opencode_legacy_note() {
+        message.push_str(&note);
     }
     HarnessResult::ok(message)
 }

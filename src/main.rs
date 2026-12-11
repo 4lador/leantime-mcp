@@ -64,7 +64,7 @@ async fn main() {
                 .about("Configure harness")
                 .subcommand(
                     Command::new("opencode")
-                        .about("opencode (~/.opencode/opencode.json or ./opencode.json)")
+                        .about("opencode (~/.config/opencode/opencode.json on every OS, or ./opencode.json)")
                         .arg(Arg::new("scope").long("scope").value_parser(["global", "project"])
                             .help("Config scope (default: global)"))
                         .arg(Arg::new("instance").long("instance").value_name("PROFILE")

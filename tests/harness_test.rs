@@ -400,3 +400,109 @@ fn setup_claude_code_global_scope_prints_cli_hint_only() {
 }
 
 use harness::SetupOptions;
+
+// ---------------------------------------------------------------- paths
+// SPEC-019 — per-OS harness config paths and env overrides.
+
+#[test]
+fn opencode_global_path_defaults_to_config_dir_on_every_os() {
+    let dir = scratch("opencode-default-path");
+    let _guard = set_home(&dir);
+    std::env::remove_var("XDG_CONFIG_HOME");
+    let p = harness::opencode_global_path();
+    assert_eq!(p, dir.join(".config/opencode/opencode.json"));
+}
+
+#[test]
+fn opencode_global_path_honours_xdg_config_home() {
+    let dir = scratch("opencode-xdg");
+    let _guard = set_home(&dir);
+    let custom = if cfg!(windows) {
+        "C:\\xdg-custom"
+    } else {
+        "/custom/xdg"
+    };
+    std::env::set_var("XDG_CONFIG_HOME", custom);
+    let p = harness::opencode_global_path();
+    std::env::remove_var("XDG_CONFIG_HOME");
+    assert_eq!(p, PathBuf::from(custom).join("opencode/opencode.json"));
+}
+
+#[test]
+fn hermes_config_path_honours_hermes_home() {
+    let dir = scratch("hermes-home-env");
+    let _guard = set_home(&dir);
+    let custom = if cfg!(windows) {
+        "C:\\hermes-home"
+    } else {
+        "/custom/hermes"
+    };
+    std::env::set_var("HERMES_HOME", custom);
+    let p = harness::hermes_config_path();
+    std::env::remove_var("HERMES_HOME");
+    assert_eq!(p, PathBuf::from(custom).join("config.yaml"));
+}
+
+#[test]
+fn hermes_config_path_unix_defaults_to_home_dotfolder() {
+    let dir = scratch("hermes-unix-default");
+    let _guard = set_home(&dir);
+    std::env::remove_var("HERMES_HOME");
+    let p = harness::hermes_config_path();
+    if cfg!(windows) {
+        // Native Windows: LOCALAPPDATA wins; assert the shape, not the
+        // machine's actual LOCALAPPDATA value.
+        assert!(p.ends_with("hermes\\config.yaml") || p.ends_with("hermes/config.yaml"));
+    } else {
+        assert_eq!(p, dir.join(".hermes/config.yaml"));
+    }
+}
+
+#[test]
+fn codex_config_path_honours_codex_home() {
+    let dir = scratch("codex-home-env");
+    let _guard = set_home(&dir);
+    let custom = if cfg!(windows) {
+        "C:\\codex-home"
+    } else {
+        "/custom/codex"
+    };
+    std::env::set_var("CODEX_HOME", custom);
+    let p = harness::codex_config_path();
+    std::env::remove_var("CODEX_HOME");
+    assert_eq!(p, PathBuf::from(custom).join("config.toml"));
+}
+
+#[test]
+fn setup_opencode_warns_about_legacy_stray_config() {
+    let dir = scratch("oc-legacy-warn");
+    let _guard = set_home(&dir);
+    std::env::remove_var("XDG_CONFIG_HOME");
+    std::env::set_var("LEANTIME_URL", "https://legacy.example");
+    std::env::set_var("LEANTIME_API_KEY", "lt_legacy_key");
+
+    // The ≤ 2.10.4 location, with a config left behind.
+    let legacy = dir.join(".opencode/opencode.json");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, "{}").unwrap();
+
+    let cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let r = harness::setup_opencode(true, "leantime", &None);
+    std::env::set_current_dir(cwd).unwrap();
+    std::env::remove_var("LEANTIME_URL");
+    std::env::remove_var("LEANTIME_API_KEY");
+
+    assert!(r.ok, "{}", r.message);
+    // Written to the NEW location, warn about the stray one.
+    assert!(
+        dir.join(".config/opencode/opencode.json").exists(),
+        "{}",
+        r.message
+    );
+    assert!(
+        r.message.contains("opencode never reads it there"),
+        "{}",
+        r.message
+    );
+}

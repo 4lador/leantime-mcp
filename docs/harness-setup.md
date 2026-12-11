@@ -27,12 +27,12 @@ Options:
 
 | Harness | Docs | Default scope | Config file |
 |---|---|---|---|
-| opencode | [↗](#opencode) | global | `~/.opencode/opencode.json` (default) · `./opencode.json` (`--scope project` — merges with global; `{file:}` pointers, git-safe) |
+| opencode | [↗](#opencode) | global | `~/.config/opencode/opencode.json` (default — every OS, Windows included; `XDG_CONFIG_HOME` honoured) · `./opencode.json` (`--scope project` — merges with global; `{file:}` pointers, git-safe) |
 | Claude Code | [↗](#claude-code) | **project** (its committable form) | `./.mcp.json` · user scope via the `claude` CLI |
 | Claude Desktop | [↗](#claude-desktop) | global (GUI app) | `claude_desktop_config.json` (path per OS) |
 | Cursor | [↗](#cursor) | global | `~/.cursor/mcp.json` (or `./.cursor/mcp.json`) |
 | Codex | [↗](#codex) | global | `~/.codex/config.toml` |
-| Hermes Agent | [↗](#hermes-agent) | global | `~/.hermes/config.yaml` |
+| Hermes Agent | [↗](#hermes-agent) | global | `~/.hermes/config.yaml` (macOS/Linux/WSL2) · `%LOCALAPPDATA%\hermes\config.yaml` (native Windows) |
 | Any other MCP client | [↗](#any-other-mcp-client) | — | point it at the binary |
 
 Generated configs are **bare commands containing no credentials**: the binary
@@ -92,7 +92,7 @@ as the portable fallback (headless SSH, containers).
 ## opencode
 
 ```bash
-leantmcp setup opencode                 # global: ~/.opencode/opencode.json
+leantmcp setup opencode                 # global: ~/.config/opencode/opencode.json (every OS)
 leantmcp setup opencode --scope project # project: ./opencode.json (committable)
 ```
 
@@ -137,8 +137,21 @@ Note: project-scoped Codex configs load only in trusted projects.
 ## Hermes Agent
 
 ```bash
-leantmcp setup hermes   # ~/.hermes/config.yaml (global only)
+leantmcp setup hermes   # global only — path resolved per OS (see below)
 ```
+
+Config locations (per the Hermes Agent documentation, `HERMES_HOME`
+overrides everywhere):
+
+| Where Hermes runs | `config.yaml` |
+|---|---|
+| macOS, Linux, WSL2 | `~/.hermes/config.yaml` |
+| **Windows, natively** | **`%LOCALAPPDATA%\hermes\config.yaml`** |
+
+leantime-mcp resolves the right one automatically. Versions ≤ 2.10.4 wrote
+`~/.hermes/config.yaml` on every OS — on native Windows that file is never
+read by Hermes; setup warns when such a stray config is found (check and
+delete it).
 
 Validated live (2026-12-04): Hermes Agent **v0.23.6** × leantime-mcp **2.10.2** ×
 Leantime 3.13.2 — handshake + 43 tools, one-shot agent flows (list / create →
