@@ -270,6 +270,11 @@ fn setup_opencode_named_instance_pointer() {
 fn harness_paths_are_in_home() {
     let dir = scratch("paths");
     let _guard = set_home(&dir);
+    // Hermetic: runners may export XDG_CONFIG_HOME — without clearing it,
+    // opencode_global_path() legitimately escapes the sandbox (SPEC-019).
+    std::env::remove_var("XDG_CONFIG_HOME");
+    std::env::remove_var("HERMES_HOME");
+    std::env::remove_var("CODEX_HOME");
     assert!(harness::cursor_config_path().starts_with(&dir));
     assert!(harness::codex_config_path().starts_with(&dir));
     assert!(harness::opencode_global_path().starts_with(&dir));

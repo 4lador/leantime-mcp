@@ -759,12 +759,20 @@ mod tests {
     /// Both HOME and USERPROFILE are overridden: on Windows,
     /// `config::home_dir()` reads USERPROFILE FIRST, so a HOME-only
     /// sandbox would silently let `setup hermes` write the REAL user's
-    /// `~/.hermes/config.yaml`.
+    /// config. SPEC-019: the harness paths now also read env overrides —
+    /// `HERMES_HOME` is pointed INTO the sandbox (it wins over
+    /// LOCALAPPDATA, so native Windows stays hermetic) and
+    /// `XDG_CONFIG_HOME`/`CODEX_HOME` are cleared, or `opencode_global_path()`
+    /// /`codex_config_path()` would escape the sandbox on runners that
+    /// export XDG_CONFIG_HOME.
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct SandboxedHome {
         old_home: Option<std::ffi::OsString>,
         old_userprofile: Option<std::ffi::OsString>,
+        old_hermes_home: Option<std::ffi::OsString>,
+        old_xdg_config: Option<std::ffi::OsString>,
+        old_codex_home: Option<std::ffi::OsString>,
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -773,6 +781,9 @@ mod tests {
             let guard = HOME_LOCK.lock().unwrap();
             let old_home = std::env::var_os("HOME");
             let old_userprofile = std::env::var_os("USERPROFILE");
+            let old_hermes_home = std::env::var_os("HERMES_HOME");
+            let old_xdg_config = std::env::var_os("XDG_CONFIG_HOME");
+            let old_codex_home = std::env::var_os("CODEX_HOME");
             let home = std::env::temp_dir().join(format!(
                 "leantmcp-harness-test-{tag}-{}/",
                 std::process::id()
@@ -781,9 +792,15 @@ mod tests {
             std::fs::create_dir_all(home.join(".hermes")).expect("sandbox .hermes dir");
             std::env::set_var("HOME", &home);
             std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("HERMES_HOME", &home);
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::remove_var("CODEX_HOME");
             Self {
                 old_home,
                 old_userprofile,
+                old_hermes_home,
+                old_xdg_config,
+                old_codex_home,
                 _guard: guard,
             }
         }
@@ -796,6 +813,21 @@ mod tests {
             }
             if let Some(up) = &self.old_userprofile {
                 std::env::set_var("USERPROFILE", up);
+            }
+            if let Some(h) = &self.old_hermes_home {
+                std::env::set_var("HERMES_HOME", h);
+            } else {
+                std::env::remove_var("HERMES_HOME");
+            }
+            if let Some(x) = &self.old_xdg_config {
+                std::env::set_var("XDG_CONFIG_HOME", x);
+            } else {
+                std::env::remove_var("XDG_CONFIG_HOME");
+            }
+            if let Some(c) = &self.old_codex_home {
+                std::env::set_var("CODEX_HOME", c);
+            } else {
+                std::env::remove_var("CODEX_HOME");
             }
         }
     }
