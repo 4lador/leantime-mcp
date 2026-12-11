@@ -90,7 +90,7 @@ main() {
     echo ""
   fi
 
-  info "Run '${BINARY_NAME} setup global' to configure for opencode"
+  info "Run '${BINARY_NAME} setup' to configure for opencode"
 }
 
 main "$@"

@@ -180,9 +180,9 @@ if (Test-UserPathHas $InstallDir) {
 }
 
 # Make the current session work immediately: irm | iex runs inside the
-# user's shell, so 'leantmcp setup global' right after must just work.
+# user's shell, so 'leantmcp setup' right after must just work.
 if (($env:Path -split ';') -notcontains $InstallDir) {
     $env:Path = "$env:Path;$InstallDir"
 }
 
-Write-Info "Run '$BinaryName setup global' to configure for opencode"
+Write-Info "Run '$BinaryName setup' to configure for opencode"
