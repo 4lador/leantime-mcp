@@ -480,9 +480,14 @@ pub fn setup_opencode(global: bool, server_name: &str, pinned: &Option<String>) 
     let mut message = format!("Written to {}", path.display());
     if !key_value.starts_with("{file:") {
         message.push_str(&format!(
-            "\n! [DEPRECATED] The API key was stored in PLAINTEXT in {}. This fallback exists for\n  bootstrapping only and will be removed in a future version.\n  Migrate now: run 'leantmcp key set' (stores the key in the 0600 keyring),\n  then re-run 'leantmcp setup {}' — the config then only holds a {{file:}} pointer, no secret.",
+            "\n! [DEPRECATED] The API key was stored in PLAINTEXT in {}. This fallback exists for\n  bootstrapping only and will be removed in a future version.\n  Migrate now: run 'leantmcp key set' (stores the key in the 0600 keyring),\n  then re-run 'leantmcp setup{}' — the config then only holds a {{file:}} pointer, no secret.",
             path.display(),
-            if global { "global" } else { "project" }
+            // Current syntax only: bare `setup` IS opencode + global scope;
+            // "setup global"/"setup project" died with the 2.x harness setup
+            // overhaul. The old hint formatted the dead subcommand back in —
+            // caught live on the SPEC-017 test machine once the PATH fix
+            // let the command through.
+            if global { "" } else { " opencode --scope project" }
         ));
     }
     HarnessResult::ok(message)

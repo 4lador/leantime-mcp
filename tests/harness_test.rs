@@ -204,6 +204,16 @@ fn setup_opencode_fresh_key_warns_plaintext() {
     assert!(r.message.contains("PLAINTEXT"), "{}", r.message);
     assert!(r.message.contains("[DEPRECATED]"), "{}", r.message);
     assert!(r.message.contains("leantmcp key set"), "{}", r.message);
+    // The hint must use the CURRENT setup syntax: "setup global"/"setup
+    // project" died with the 2.x harness overhaul (SPEC-017 follow-up — the
+    // old hint formatted the dead subcommand back in).
+    assert!(
+        r.message
+            .contains("leantmcp setup opencode --scope project"),
+        "{}",
+        r.message
+    );
+    assert!(!r.message.contains("setup global"), "{}", r.message);
 
     let v = read_json(&dir.join("opencode.json"));
     assert_eq!(
