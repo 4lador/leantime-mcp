@@ -185,4 +185,5 @@ if (($env:Path -split ';') -notcontains $InstallDir) {
     $env:Path = "$env:Path;$InstallDir"
 }
 
-Write-Info "Run '$BinaryName setup' to configure for opencode"
+Write-Info "Run '$BinaryName setup' to configure for opencode (default harness)"
+Write-Info "Other harnesses: '$BinaryName setup --help' — claude-code, claude-desktop, cursor, codex, hermes"

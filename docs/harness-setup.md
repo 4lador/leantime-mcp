@@ -27,7 +27,7 @@ Options:
 
 | Harness | Docs | Default scope | Config file |
 |---|---|---|---|
-| opencode | [↗](#opencode) | global | `./opencode.json` (merges with global; `{file:}` pointers, git-safe) · `~/.opencode/opencode.json` |
+| opencode | [↗](#opencode) | global | `~/.opencode/opencode.json` (default) · `./opencode.json` (`--scope project` — merges with global; `{file:}` pointers, git-safe) |
 | Claude Code | [↗](#claude-code) | **project** (its committable form) | `./.mcp.json` · user scope via the `claude` CLI |
 | Claude Desktop | [↗](#claude-desktop) | global (GUI app) | `claude_desktop_config.json` (path per OS) |
 | Cursor | [↗](#cursor) | global | `~/.cursor/mcp.json` (or `./.cursor/mcp.json`) |
@@ -50,6 +50,44 @@ The config a harness ends up with is simply:
   }
 }
 ```
+
+## Where secrets live
+
+The keyring is a **file store managed by `leantime-mcp` itself** — not the
+OS credential store. Same mechanism on every OS:
+
+| OS | Root | Key protection |
+|---|---|---|
+| Linux / macOS | `~/.config/leantime/` | file mode `0600` from the first byte |
+| Windows | `%USERPROFILE%\.config\leantime\` | plain write — inherited NTFS ACLs of the user profile |
+
+Layout: a `default` file naming the active profile, and one
+`instances/<name>/` directory per instance holding `api-key` and
+`instance-url`. Harness configs never hold the secret itself — they hold a
+`{file:…}` pointer that the binary resolves at startup.
+
+Two bootstrap paths — pick one:
+
+1. **Recommended** — credentials first, pointers everywhere:
+   `leantmcp url set …` + `leantmcp key set`, then `leantmcp setup <harness>`.
+   Every generated config only ever contains pointers — no plaintext
+   secret anywhere.
+2. **Quickstart** — `leantmcp setup` directly: it prompts for the URL and
+   the key and, when the keyring has no entry yet, falls back to storing
+   the key **in plaintext inside the harness config** (a bootstrapping
+   crutch, loudly deprecated in the output). Migrate immediately:
+   `leantmcp key set`, then re-run the same `setup` command — the config
+   becomes a pointer.
+
+Threat model, honestly: the files protect against other local users (Unix
+mode `0600`; Windows inherits the profile's ACLs — only you, SYSTEM and
+Administrators can read them) and, through pointers, against secrets
+leaking via committed or synced configs. They do **not** protect against a
+process running inside your own session — by design: this is an
+agent-first tool, and the agents are that process. Per-user encryption at
+rest (Windows Credential Manager / DPAPI, macOS Keychain, Linux Secret
+Service) is planned as a future hardening step, with this file layout kept
+as the portable fallback (headless SSH, containers).
 
 ## opencode
 

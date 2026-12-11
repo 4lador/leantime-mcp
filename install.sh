@@ -90,7 +90,8 @@ main() {
     echo ""
   fi
 
-  info "Run '${BINARY_NAME} setup' to configure for opencode"
+  info "Run '${BINARY_NAME} setup' to configure for opencode (default harness)"
+  info "Other harnesses: '${BINARY_NAME} setup --help' — claude-code, claude-desktop, cursor, codex, hermes"
 }
 
 main "$@"
