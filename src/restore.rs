@@ -725,6 +725,10 @@ pub async fn execute_restore(
 
     // 2. Create milestones
     let mut ms_created = 0;
+    // SPEC-020: milestones whose creation came back UNCONFIRMED may exist
+    // server-side — they must never be re-created (as milestones or as
+    // fallback tickets below).
+    let mut unconfirmed_milestones = std::collections::HashSet::new();
     for ms in &milestones {
         let old_id = id_str(&ms["id"]);
         let mut values = json!({
@@ -738,19 +742,18 @@ pub async fn execute_restore(
                 values["description"] = json!(desc);
             }
         }
-        match client
-            .call("tickets.addTicket", json!({"values": values}))
-            .await
-        {
-            Ok(r) => match new_entity_id(&old_id, &r) {
-                Ok(new_id) => {
-                    ms_map.insert(old_id, new_id);
-                    ms_created += 1;
-                }
-                Err(e) => failures.push(format!("milestone {e}")),
-            },
+        // SPEC-020: hardened create path — a lost/malformed response is
+        // UNCERTAINTY, not failure: the milestone may exist server-side.
+        match client.create_ticket(values).await {
+            Ok(new_id) => {
+                ms_map.insert(old_id, id_str(&new_id));
+                ms_created += 1;
+            }
             Err(e) => {
                 failures.push(format!("milestone {}: {}", old_id, e));
+                if matches!(e, crate::client::ApiError::UnconfirmedCreate(_)) {
+                    unconfirmed_milestones.insert(old_id);
+                }
             }
         }
     }
@@ -887,6 +890,17 @@ pub async fn execute_restore(
                 ticket_map.insert(old_tid, new_ms_id.clone());
                 continue; // NE PAS créer — déjà fait depuis la section milestones
             }
+            // SPEC-020: the milestone's creation was left unconfirmed — it
+            // may exist server-side. Never re-create it as a regular ticket,
+            // and do NOT map old-id → old-id (a dangling/colliding
+            // reference on the new instance is worse than no reference).
+            if unconfirmed_milestones.contains(&old_tid) {
+                warnings.push(format!(
+                    "milestone {} was left unconfirmed by its creation — NOT re-created as a regular ticket; verify it exists on the instance (its subtask references are left unresolved)",
+                    old_tid
+                ));
+                continue;
+            }
             // Milestone not in ms_map (inconsistent backup) — create as ticket + warning
             warnings.push(format!(
                 "milestone ticket {} not found in milestones section — creating as regular ticket",
@@ -901,17 +915,13 @@ pub async fn execute_restore(
             }
         }
 
-        match client
-            .call("tickets.addTicket", json!({"values": values}))
-            .await
-        {
-            Ok(r) => match new_entity_id(&old_id, &r) {
-                Ok(new_id) => {
-                    ticket_map.insert(old_id, new_id);
-                    tickets_created += 1;
-                }
-                Err(e) => failures.push(format!("ticket {e}")),
-            },
+        // SPEC-020: hardened create path — uncertainty surfaces distinctly
+        // from definite failure in the failures list.
+        match client.create_ticket(values).await {
+            Ok(new_id) => {
+                ticket_map.insert(old_id, id_str(&new_id));
+                tickets_created += 1;
+            }
             Err(e) => {
                 failures.push(format!("ticket {}: {}", old_id, e));
             }

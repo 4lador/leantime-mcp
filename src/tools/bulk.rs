@@ -14,7 +14,14 @@ fn bulk_summary(results: Vec<Value>) -> Value {
         .iter()
         .filter(|r| r.get("ok") == Some(&json!(true)))
         .count();
-    json!({ "summary": { "total": total, "created": created, "failed": total - created }, "results": results })
+    // SPEC-020: unconfirmed items are neither created nor failed — the
+    // instance may have persisted them. Counted separately so the caller
+    // reconciles instead of blind-retrying the batch.
+    let unconfirmed = results
+        .iter()
+        .filter(|r| r.get("unconfirmed") == Some(&json!(true)))
+        .count();
+    json!({ "summary": { "total": total, "created": created, "failed": total - created - unconfirmed, "unconfirmed": unconfirmed }, "results": results })
 }
 
 /// Records one successful write's route, tracking mid-batch divergence.
@@ -221,23 +228,21 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
         for (i, t) in tickets.iter().enumerate() {
             let v = build_create_payload(&pid_num, t);
 
-            match c.call("tickets.addTicket", json!({ "values": v })).await {
-                Ok(r) => {
-                    if let Some(id) = created_id(&r) {
-                        let id_str = match id {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        results.push(json!({ "index": i + 1, "ok": true, "id": id_str }));
-                    } else if is_leantime_error(&r) {
-                        results.push(
-                            json!({ "index": i + 1, "ok": false, "error": leantime_error_msg(&r) }),
-                        );
-                    } else {
-                        results.push(
-                            json!({ "index": i + 1, "ok": false, "error": format!("unexpected API response: {r}") }),
-                        );
-                    }
+            // SPEC-020: hardened create path per item — an unconfirmed item
+            // (response lost/malformed) is neither created nor failed. Bulk
+            // item ids stay stringified (historical shape).
+            match c.create_ticket(v).await {
+                Ok(id) => {
+                    let id_str = match id {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    results.push(json!({ "index": i + 1, "ok": true, "id": id_str }));
+                }
+                Err(e @ crate::client::ApiError::UnconfirmedCreate(_)) => {
+                    results.push(
+                        json!({ "index": i + 1, "ok": false, "unconfirmed": true, "error": e.to_string() }),
+                    );
                 }
                 Err(e) => {
                     results.push(json!({ "index": i + 1, "ok": false, "error": e.to_string() }))
@@ -486,7 +491,7 @@ pub(super) fn tools() -> Vec<Tool> {
     let rate = RATE_LIMIT_NOTE;
     vec![
         tool_with_annotations("leantime_bulk_create_tickets", format!("Create multiple tickets in one call (max {}). ALL items are validated BEFORE anything is created — if any item fails validation (missing assignment, unknown editorId), nothing is created. Descriptions are Markdown, converted to rich HTML per ticket. Each item requires editorId or unassigned: true. ALWAYS call with dryRun: true first — validate the whole batch and show the per-item preview, then execute on approval.{}", MAX_BATCH, rate),
-            vec![rs("projectId", "The project ID"), ("tickets".to_string(), json!({"type": "array", "description": format!("Array of ticket specifications (max {})", MAX_BATCH), "minItems": 1, "maxItems": MAX_BATCH})), ob("dryRun", DRY_RUN_DESC), os("idempotencyKey", IDEMPOTENCY_HINT)],
+            vec![rs("projectId", "The project ID"), ("tickets".to_string(), json!({"type": "array", "description": format!("Array of ticket specifications (max {})", MAX_BATCH), "minItems": 1, "maxItems": MAX_BATCH})), ob("dryRun", DRY_RUN_DESC), os("idempotencyKey", TICKET_CREATION_IDEMPOTENCY_HINT)],
             vec!["projectId", "tickets"], Box::new(h_bulk_create), ToolAnnotations::write()),
         tool_with_annotations("leantime_bulk_update_tickets", format!("Update multiple tickets in one call (max {}). Uses the patch API — only provided fields change. Results are per-item: some may succeed while others fail. ALWAYS call with dryRun: true first — validate the whole batch and show the per-item preview, then execute on approval.{}", MAX_BATCH, rate),
             vec![rs("projectId", "The project ID"), ("updates".to_string(), json!({"type": "array", "description": format!("Array of ticket updates (max {})", MAX_BATCH), "minItems": 1, "maxItems": MAX_BATCH})), ob("dryRun", DRY_RUN_DESC)],

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Write-safety hardening on the creation and patch paths (SPEC-020 — inspired by the analysis of razvan0birsan/leantime-mcp, adapted to SPEC-005/007/011/012/014)**. `tickets.addTicket` now answers a strict typed serde envelope (object required — an array-form response is not a JSON-RPC answer, result XOR error with duplicate fields rejected, response id exactly correlated) through a dedicated HTTP client that follows no redirects and never re-sends at transport level — both double-creation vectors. Outcomes are classified: a correlated success yields the id (shape preserved — SPEC-012 tolerance lives INSIDE the envelope); a correlated error is a definite rejection (`CreateRejected` for soft errors); anything else is `UnconfirmedCreate` — the ticket MAY exist, so it is never blind-retried. Both patch routes (`patchTicket`/`patch`) now require a correlated envelope: a malformed patch response is terminal `UnconfirmedPatchResponse` (the update may have applied) instead of a silent `Ok(null)` success, while a malformed -32601 stays `Parse` and never becomes a capability signal (SPEC-014 preserved). **The idempotency journal now records uncertainty**: an unconfirmed creation outcome journaled under the key replays as an ERROR envelope with no mutation sent, until reconciled with the instance. Bulk reports count `unconfirmed` items separately from `failed`. Restore never re-creates an unconfirmed milestone as a fallback ticket. `serde` (derive) added as a direct dependency. Local-only commit — push and release pending review.
+
+> 🙏 **Downstream credit**: the mechanisms above (a dedicated create HTTP client with no redirects and no transport-level re-sends, a strict typed JSON-RPC envelope, journaling of unconfirmed creation outcomes, and the restore unconfirmed guard) are **inspired by the detailed analysis of the [razvan0birsan/leantime-mcp fork](https://github.com/razvan0birsan/leantime-mcp)** — `uat` branch, ~1600 lines against v2.10.3, documented in their `fork-maintenance.md` — thank you.
+
 ## v2.10.5 — 2026-12-11
 
 ### Fixed

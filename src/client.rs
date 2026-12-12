@@ -4,6 +4,14 @@ use std::time::Duration;
 const MAX_429_RETRIES: usize = 5;
 const MAX_NETWORK_RETRIES: usize = 2;
 const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 10;
+/// Ticket creation on the wire — strict typed envelope (SPEC-020).
+const ADD_TICKET_RPC: &str = "leantime.rpc.tickets.addTicket";
+/// Both patch wire routes (SPEC-011 negotiation): write responses must be
+/// fully correlated (SPEC-020).
+const PATCH_RPC_ROUTES: [&str; 2] = [
+    "leantime.rpc.tickets.patchTicket",
+    "leantime.rpc.tickets.patch",
+];
 
 /// RPC methods that only read state — safe to retry on transient 5xx,
 /// because replaying them has no side effects. Default-deny: any method
@@ -131,6 +139,11 @@ pub struct LeantimeClient {
     api_key: String,
     rpc_id: u64,
     http: reqwest::Client,
+    /// Dedicated client for ticket creation (SPEC-020): no redirects (a
+    /// followed 307/308 re-validates the POST body) and no transport-level
+    /// re-sends (hyper silently re-emits a POST on a reused connection
+    /// whose send failed before any byte) — both double-creation vectors.
+    ticket_create_http: reqwest::Client,
     discovered_rate_limit: Option<u32>,
     status_cache: std::collections::HashMap<String, Value>,
     user_cache: Option<(Vec<Value>, std::time::Instant)>,
@@ -278,9 +291,103 @@ pub enum ApiError {
         /// The transient 5xx status the instance returned.
         status: u16,
     },
+    /// Leantime rejected the creation outright — a soft error (`{type:
+    /// "error", msg}`) inside a correlated success envelope. Definite
+    /// rejection: nothing was written.
+    #[error("Leantime rejected ticket creation: {0}")]
+    CreateRejected(String),
+    /// A ticket may have been created, but the response cannot confirm it
+    /// (malformed/unconfirmed envelope, or a correlated success with no
+    /// usable id). Deliberately not retried.
+    #[error("Unconfirmed ticket creation: {0} — the instance may have persisted the ticket; re-read the project's tickets before retrying.")]
+    UnconfirmedCreate(String),
+    /// A patch may have been applied, but the response cannot confirm it.
+    /// Terminal: never retried, never a route-fallback/self-heal signal
+    /// (SPEC-020).
+    #[error("Unconfirmed ticket update: invalid JSON-RPC response — the update may or may not have been applied. Re-read the ticket before retrying.")]
+    UnconfirmedPatchResponse,
     /// Defensive: the retry loop exited without returning.
     #[error("Unreachable state — please report this bug")]
     Unreachable,
+}
+
+/// Typed strict envelope of an addTicket response (SPEC-020). Serde rejects
+/// duplicate fields (a JSON `Value` would silently overwrite them), and the
+/// `present` deserializer keeps an explicit `null` distinct from an absent
+/// field — so `result` and `error` are genuinely XOR-checked.
+#[derive(serde::Deserialize)]
+struct CreateTicketEnvelope {
+    jsonrpc: String,
+    id: u64,
+    #[serde(default, deserialize_with = "present")]
+    result: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<CreateTicketRpcError>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CreateTicketRpcError {
+    Object {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+}
+
+/// Deserialize `Some(value)` only when the field is present — combined with
+/// `#[serde(default)]`, absence and explicit `null` stay distinguishable.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Build the shared [`ApiError::Rpc`] from parsed envelope fields.
+fn rpc_error(code: i64, message: &str, data: Option<&str>) -> ApiError {
+    ApiError::Rpc {
+        code,
+        message: message.to_string(),
+        data: match data {
+            Some(d) if !d.is_empty() => format!(" — {d}"),
+            _ => String::new(),
+        },
+    }
+}
+
+/// Strict typed parse of an addTicket response (SPEC-020). A correlated
+/// success yields the result for tolerant id extraction (SPEC-012 shapes,
+/// inside the envelope); a correlated error is a definite rejection; ANY
+/// other shape is uncertainty — the instance may have persisted the ticket.
+fn ticket_create_envelope(raw: &[u8], request: &Value) -> Result<Value, ApiError> {
+    let unconfirmed = || ApiError::UnconfirmedCreate("invalid JSON-RPC response".into());
+    // A response to a single request must be an object — serde would also
+    // happily deserialize a struct from an array of its fields.
+    if raw.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+        return Err(unconfirmed());
+    }
+    let envelope: CreateTicketEnvelope = serde_json::from_slice(raw).map_err(|_| unconfirmed())?;
+    if envelope.jsonrpc != "2.0" || request["id"].as_u64() != Some(envelope.id) {
+        return Err(unconfirmed());
+    }
+    match (envelope.result, envelope.error) {
+        (Some(result), None) => Ok(result),
+        (
+            None,
+            Some(CreateTicketRpcError::Object {
+                code,
+                message,
+                data,
+            }),
+        ) => Err(rpc_error(
+            code,
+            &message,
+            data.as_ref().and_then(Value::as_str),
+        )),
+        _ => Err(unconfirmed()),
+    }
 }
 
 /// Outcome of ONE HTTP round trip — retry policy stays with the caller
@@ -369,10 +476,52 @@ async fn rpc_roundtrip(
         }
         raw.extend_from_slice(&chunk);
     }
+    // SPEC-020: ticket creation answers a strict typed envelope — result XOR
+    // error, correlated id, object form required. Any other shape is
+    // UNCERTAINTY (the instance may have persisted the ticket), never a
+    // plain failure.
+    if body["method"] == ADD_TICKET_RPC {
+        return match ticket_create_envelope(&raw, body) {
+            Ok(result) => RoundTrip::Ok(result),
+            Err(error) => RoundTrip::Fail(error),
+        };
+    }
+
+    // SPEC-020: both patch routes must answer a correlated envelope — on
+    // success as well as on failure. A malformed one may follow an applied
+    // mutation: terminal uncertainty, never a success, and a malformed
+    // -32601 still never acts as a capability signal (SPEC-014).
+    let is_patch_route = PATCH_RPC_ROUTES.contains(&body["method"].as_str().unwrap_or(""));
     let json: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
+        Err(_) if is_patch_route => return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse),
         Err(e) => return RoundTrip::Fail(ApiError::Parse(e.to_string())),
     };
+
+    if is_patch_route {
+        // Correlation: id PRESENCE (matching the SPEC-014 gate's documented
+        // deviation — the transport is strictly sequential, responses pair
+        // by the transport; equality is only meaningful when pipelined).
+        // The typed addTicket envelope above keeps full id equality for
+        // creations, where every response is also freshly parsed.
+        let correlated = json.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+            && !json.get("id").map(Value::is_null).unwrap_or(true);
+        let result = json.get("result");
+        let error = json.get("error");
+        let malformed = !correlated
+            || result.is_some() == error.is_some()
+            || (error.is_some()
+                && (error.and_then(|e| e.get("code")).is_none()
+                    || error.and_then(|e| e.get("message")).is_none()));
+        if malformed {
+            if error.and_then(|e| e.get("code")).and_then(Value::as_i64) == Some(-32601) {
+                return RoundTrip::Fail(ApiError::Parse(
+                    "Invalid method rejection response (uncorrelated JSON-RPC error)".into(),
+                ));
+            }
+            return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse);
+        }
+    }
 
     if let Some(err) = json.get("error") {
         let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
@@ -503,6 +652,14 @@ impl LeantimeClient {
                 // TLS builder failures are virtually impossible with rustls;
                 // falling back to the default client beats panicking in a library.
                 .unwrap_or_default(),
+            ticket_create_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+                // Same near-impossibility; the safety property degrades with
+                // the default client but the strict envelope still holds.
+                .unwrap_or_default(),
             discovered_rate_limit: None,
             status_cache: std::collections::HashMap::new(),
             user_cache: None,
@@ -581,6 +738,55 @@ impl LeantimeClient {
         }
         self.progress = progress;
         result
+    }
+
+    /// Create a ticket/milestone through the hardened create path (SPEC-020):
+    /// dedicated HTTP client (no redirects, no transport re-sends — both
+    /// double-creation vectors), strict typed envelope, one application
+    /// attempt. 429s retry transparently (a 429 never executes server-side);
+    /// 5xx/network surface [`ApiError::Ambiguous`] like any write. Id
+    /// extraction stays tolerant INSIDE the correlated result (SPEC-012
+    /// shapes: bare int/string, `["42"]` wrap); a Leantime soft error inside
+    /// a correlated success is a definite rejection; anything else is
+    /// [`ApiError::UnconfirmedCreate`]. The extracted id keeps its wire
+    /// shape (number or string) — callers needing strings stringify.
+    pub async fn create_ticket(&mut self, values: Value) -> Result<Value, ApiError> {
+        self.rpc_id += 1;
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": ADD_TICKET_RPC,
+            "params": { "values": values },
+            "id": self.rpc_id,
+        });
+        let url = format!("{}/api/jsonrpc", self.base_url);
+        // Progress flows exactly like `call` (take/restore; a step lands
+        // after the attempt regardless of outcome).
+        let mut progress = self.progress.take();
+        let result = request_with_retries(
+            &self.ticket_create_http,
+            &url,
+            &self.api_key,
+            &body,
+            &mut self.discovered_rate_limit,
+            progress.as_mut(),
+        )
+        .await;
+        if let Some(p) = progress.as_mut() {
+            p.step("tickets.addTicket");
+        }
+        self.progress = progress;
+        let result = result?;
+        if crate::tools::is_leantime_error(&result) {
+            return Err(ApiError::CreateRejected(crate::tools::leantime_error_msg(
+                &result,
+            )));
+        }
+        match crate::tools::created_id(&result) {
+            Some(id) => Ok(id.clone()),
+            None => Err(ApiError::UnconfirmedCreate(format!(
+                "correlated success response without a usable id — raw: {result}"
+            ))),
+        }
     }
 
     /// Patch a ticket (or milestone — a milestone is a ticket) through the

@@ -2,11 +2,14 @@
 //! mutation without duplicating it when the first response was lost on
 //! the agent's side (harness timeout, session restart, retry loop).
 //!
-//! Scope (deliberately narrow, documented in the spec): the journal
-//! captures **successful** results only, keyed by an explicit
-//! `idempotencyKey` scoped to (instance, tool, key). It does NOT cover
-//! `Ambiguous` outcomes (a lost server response leaves nothing to
-//! journal — the error still says "verify before retrying").
+//! Scope (SPEC-005, extended by SPEC-020): the journal captures successful
+//! results AND returned unconfirmed creation outcomes, keyed by an explicit
+//! `idempotencyKey` scoped to (instance, tool, key). An unconfirmed entry
+//! (creation response lost or malformed — the ticket may exist) replays as
+//! an error envelope with NO mutation sent, until reconciled with the
+//! instance. `Ambiguous` 5xx outcomes (a transient server error after the
+//! request was sent) remain unjournaled: the error says "verify before
+//! retrying".
 //!
 //! Storage: one JSON file per instance profile (or a fallback file when
 //! the server runs on pure env credentials), written atomically
@@ -26,7 +29,8 @@ const DEFAULT_TTL_DAYS: i64 = 7;
 /// Outcome of a journal lookup for a key.
 #[derive(Debug)]
 pub enum Lookup {
-    /// The key succeeded before on the same tool — the cached result.
+    /// The key has a recorded result for the same tool — a confirmed result,
+    /// or a retained unconfirmed creation outcome (SPEC-020).
     Hit(Value),
     /// The key was used by a DIFFERENT tool — never silently reuse it.
     Mismatch(String),

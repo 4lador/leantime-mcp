@@ -67,15 +67,25 @@ async fn progress_token_yields_notifications_before_response() {
         .with_body(json!({"jsonrpc": "2.0", "result": [], "id": 1}).to_string())
         .create_async()
         .await;
+    // SPEC-020: the strict create envelope correlates the response id with
+    // the request id — the mock echoes whatever id it receives.
+    fn echo_add_response(req: &mockito::Request) -> Vec<u8> {
+        let body: serde_json::Value =
+            serde_json::from_slice(req.body().unwrap_or(&Vec::new())).unwrap_or(json!(null));
+        let id = body.get("id").cloned().unwrap_or(json!(0));
+        json!({ "jsonrpc": "2.0", "result": ["42"], "id": id })
+            .to_string()
+            .into_bytes()
+    }
     let add = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.tickets.addTicket"}).to_string(),
         ))
-        .expect(3) // 2 items + the silent (token-less) call
+        .expect(3) // 2 items (token) + 1 item (silent call)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(json!({"jsonrpc": "2.0", "result": ["42"], "id": 1}).to_string())
+        .with_body_from_request(echo_add_response)
         .create_async()
         .await;
 

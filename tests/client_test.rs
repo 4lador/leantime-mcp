@@ -1079,3 +1079,198 @@ async fn method_rejection_correlated_still_surfaces_as_rpc_error() {
     }
     m.assert();
 }
+
+// ---------------------------------------------------------------- SPEC-020 write-safety
+
+#[tokio::test]
+async fn create_ticket_accepts_bare_id() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"2.0","result":42,"id":1}"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    let id = client
+        .create_ticket(json!({"headline": "t"}))
+        .await
+        .unwrap();
+    // The wire shape is preserved (SPEC-012): bare numeric id stays a number.
+    assert_eq!(id, json!(42));
+}
+
+#[tokio::test]
+async fn create_ticket_accepts_legacy_wrapped_id() {
+    // SPEC-012 shape preserved INSIDE the strict envelope (≤ v3.7.3).
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"2.0","result":["42"],"id":1}"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    let id = client
+        .create_ticket(json!({"headline": "t"}))
+        .await
+        .unwrap();
+    assert_eq!(id, "42");
+}
+
+#[tokio::test]
+async fn create_ticket_soft_error_is_a_definite_rejection() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"2.0","result":{"type":"error","msg":"no such project"},"id":1}"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    match client.create_ticket(json!({"headline": "t"})).await {
+        Err(ApiError::CreateRejected(msg)) => assert_eq!(msg, "no such project"),
+        other => panic!("expected CreateRejected, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn create_ticket_array_envelope_is_unconfirmed() {
+    // The WHOLE response being an array is not a JSON-RPC response: serde
+    // would deserialize a struct from an array of fields — rejected at the
+    // byte level. Uncertainty, not failure: the ticket may exist.
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body(r#"[{"jsonrpc":"2.0","result":42,"id":1}]"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    match client.create_ticket(json!({"headline": "t"})).await {
+        Err(ApiError::UnconfirmedCreate(_)) => {}
+        other => panic!("expected UnconfirmedCreate, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn create_ticket_uncorrelated_id_is_unconfirmed() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"2.0","result":42,"id":99}"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    match client.create_ticket(json!({"headline": "t"})).await {
+        Err(ApiError::UnconfirmedCreate(_)) => {}
+        other => panic!("expected UnconfirmedCreate, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn create_ticket_result_and_error_together_is_unconfirmed() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"2.0","result":42,"error":{"code":-1,"message":"x"},"id":1}"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    match client.create_ticket(json!({"headline": "t"})).await {
+        Err(ApiError::UnconfirmedCreate(_)) => {}
+        other => panic!("expected UnconfirmedCreate, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn create_ticket_rpc_error_is_a_plain_rejection() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"invalid params"},"id":1}"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    match client.create_ticket(json!({"headline": "t"})).await {
+        Err(ApiError::Rpc { code, .. }) => assert_eq!(code, -32602),
+        other => panic!("expected Rpc, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn create_ticket_never_follows_redirects() {
+    let mut server = Server::new_async().await;
+    let moved_url = format!("{}/moved", server.url());
+    let _redirect = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(307)
+        .with_header("Location", &moved_url)
+        .with_body("")
+        .create_async()
+        .await;
+    let _moved = server
+        .mock("POST", "/moved")
+        .expect(0)
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"2.0","result":42,"id":1}"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    match client.create_ticket(json!({"headline": "t"})).await {
+        // Redirect policy none: the 307 surfaces as an HTTP error without a
+        // follow — no body re-validation, no double submission.
+        Err(ApiError::Http { status: 307, .. }) => {}
+        other => panic!("expected Http(307), got {:?}", other.err()),
+    }
+    _moved.assert();
+}
+
+#[tokio::test]
+async fn patch_malformed_response_is_unconfirmed() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body("garbage")
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    match client
+        .call(
+            "tickets.patch",
+            json!({"id": 5, "params": {"headline": "x"}}),
+        )
+        .await
+    {
+        Err(ApiError::UnconfirmedPatchResponse) => {}
+        other => panic!("expected UnconfirmedPatchResponse, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn patch_uncorrelated_32601_is_parse_not_capability() {
+    // SPEC-014 preserved: a malformed -32601 is parsed garbage, never a
+    // capability answer the route fallback may trust — even on a write.
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/jsonrpc")
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"1.0","error":{"code":-32601,"message":"Method is not available via API: patch"}}"#)
+        .create_async()
+        .await;
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    match client
+        .call(
+            "tickets.patch",
+            json!({"id": 5, "params": {"headline": "x"}}),
+        )
+        .await
+    {
+        Err(ApiError::Parse(_)) => {}
+        other => panic!("expected Parse, got {:?}", other.err()),
+    }
+}

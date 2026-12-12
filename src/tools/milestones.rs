@@ -44,7 +44,9 @@ fn h_create_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
         let mut c = cl.lock().await;
         let idem_key = a.get("idempotencyKey").and_then(|v| v.as_str());
         match idempotency_check(&c, idem_key, "leantime_create_milestone") {
-            Ok(Some(replay)) => return ok_result(&replay),
+            // SPEC-020: a retained unconfirmed outcome replays as an error
+            // envelope — no mutation is sent.
+            Ok(Some(replay)) => return replay_creation_result(&replay),
             Ok(None) => {}
             Err(e) => return error_result(&e),
         }
@@ -88,33 +90,9 @@ fn h_create_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
             return dry_run_result(true, vec![], changes, vec![]);
         }
 
-        match c.call("tickets.addTicket", json!({"values": v})).await {
-            Ok(r) => {
-                if is_leantime_error(&r) {
-                    return error_result(&leantime_error_msg(&r));
-                }
-                // SPEC-012: bare id on ≥ v3.8.0, array-wrapped on ≤ v3.7.3 —
-                // no id at all is a failed creation, surfaced with the raw body.
-                let id = match created_id(&r) {
-                    Some(x) => x.clone(),
-                    None => {
-                        return error_result(&format!(
-                            "addTicket returned no usable id — raw response: {r}"
-                        ))
-                    }
-                };
-                let result = json!({ "id": id });
-                if let Some(w) =
-                    idempotency_note(&c, idem_key, "leantime_create_milestone", &result)
-                {
-                    let mut warned = result;
-                    warned["idempotencyWarning"] = json!(w);
-                    return ok_result(&warned);
-                }
-                ok_result(&result)
-            }
-            Err(e) => error_result(&e.to_string()),
-        }
+        // SPEC-020: hardened create path — strict envelope, dedicated HTTP
+        // client, uncertainty journaled under the key.
+        create_ticket_result(&mut c, v, idem_key, "leantime_create_milestone").await
     })
 }
 
@@ -361,7 +339,7 @@ pub(super) fn tools() -> Vec<Tool> {
         tool("leantime_get_milestone", "Get details of a specific milestone",
             vec![rs("projectId", "The project ID"), rs("milestoneId", "The milestone ID")], vec!["projectId", "milestoneId"], Box::new(h_get_milestone)),
         tool_with_annotations("leantime_create_milestone", format!("Create a milestone in a project. The description is {}. {} Pass the chosen editorId (get candidates with leantime_list_users), or pass unassigned: true ONLY if the user explicitly said to leave it unassigned. Call directly when the user explicitly provided every value. Prefer dryRun: true first when you chose or inferred any value (type, priority, dates…) — show the proposed fields and ask for confirmation before executing.", md, assignment),
-            vec![rs("projectId", "The project ID"), rs("headline", "Milestone title"), os("description", format!("Milestone description in {}", md)), os("editorId", "Assigned user ID (required unless unassigned: true)"), ob("unassigned", "Set to true ONLY when the user explicitly requested an unassigned milestone"), os("dateToFinish", "Due date (YYYY-MM-DD)"), os("dependentMilestone", "Parent milestone ID"), ob("dryRun", DRY_RUN_DESC), os("idempotencyKey", IDEMPOTENCY_HINT)],
+            vec![rs("projectId", "The project ID"), rs("headline", "Milestone title"), os("description", format!("Milestone description in {}", md)), os("editorId", "Assigned user ID (required unless unassigned: true)"), ob("unassigned", "Set to true ONLY when the user explicitly requested an unassigned milestone"), os("dateToFinish", "Due date (YYYY-MM-DD)"), os("dependentMilestone", "Parent milestone ID"), ob("dryRun", DRY_RUN_DESC), os("idempotencyKey", TICKET_CREATION_IDEMPOTENCY_HINT)],
             vec!["projectId", "headline"], Box::new(h_create_milestone), ToolAnnotations::write()),
         tool_with_annotations("leantime_update_milestone", format!("Update an existing milestone. Only the provided fields are changed (Leantime's patch API — only the provided fields change). The description is {}. Call directly when every value was explicitly given or resolves unambiguously. Prefer dryRun: true first when you interpreted the request or chose values yourself — show the from → to diff and ask for confirmation before executing.", md),
             vec![rs("milestoneId", "The milestone ID"), os("headline", "New milestone title"), os("description", format!("New description in {}", md)), os("editorId", "New assigned user ID (validates against leantime_list_users)"), on("status", "New status ID"), os("dateToFinish", "New due date (YYYY-MM-DD)"), os("dependentMilestone", "New parent milestone ID"), ob("dryRun", DRY_RUN_DESC)],

@@ -65,6 +65,20 @@ fn rpc_ok(result: Value) -> String {
     json!({ "jsonrpc": "2.0", "result": result, "id": 1 }).to_string()
 }
 
+/// SPEC-020: correlate the response id with the sequential request id while
+/// returning a fixed `result` (static id-1 bodies now mis-correlate: the
+/// users.getAll mock consumes rpc_id 1, so addTicket arrives as id 2+).
+fn echo_body_with(result: Value) -> impl Fn(&mockito::Request) -> Vec<u8> {
+    move |req: &mockito::Request| {
+        let body: Value =
+            serde_json::from_slice(req.body().unwrap_or(&Vec::new())).unwrap_or(json!(null));
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        json!({ "jsonrpc": "2.0", "result": result, "id": id })
+            .to_string()
+            .into_bytes()
+    }
+}
+
 // ---------------------------------------------------------------- update_project
 
 #[tokio::test]
@@ -807,7 +821,7 @@ async fn create_ticket_normalizes_array_id_and_keeps_string_project_id() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([55])))
+        .with_body_from_request(echo_body_with(json!([55])))
         .create_async()
         .await;
 
@@ -847,7 +861,7 @@ async fn create_ticket_accepts_bare_id_shape_modern_leantime() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(42)))
+        .with_body_from_request(echo_body_with(json!(42)))
         .create_async()
         .await;
 
@@ -883,7 +897,7 @@ async fn create_ticket_accepts_bare_string_id_shape() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!("43")))
+        .with_body_from_request(echo_body_with(json!("43")))
         .create_async()
         .await;
 
@@ -922,7 +936,7 @@ async fn create_ticket_body_without_id_is_an_error() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"unexpected": "shape"})))
+        .with_body_from_request(echo_body_with(json!({"unexpected": "shape"})))
         .create_async()
         .await;
 
@@ -935,8 +949,10 @@ async fn create_ticket_body_without_id_is_an_error() {
     let (is_err, parsed) = parse(&r);
     assert!(is_err, "expected an error envelope: {:?}", parsed);
     let text = parsed.as_str().unwrap_or_default();
-    assert!(text.contains("addTicket returned no usable id"), "{}", text);
-    assert!(text.contains("raw response"), "{}", text);
+    // SPEC-020: a correlated success without a usable id is UNCERTAINTY
+    // (the ticket may exist) — no longer a plain failed creation.
+    assert!(text.contains("Unconfirmed ticket creation"), "{}", text);
+    assert!(text.contains("raw"), "{}", text);
     assert!(text.contains("unexpected"), "{}", text);
     add.assert();
 }
@@ -962,7 +978,7 @@ async fn create_milestone_accepts_bare_id_shape_modern_leantime() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(77)))
+        .with_body_from_request(echo_body_with(json!(77)))
         .create_async()
         .await;
 
@@ -1301,7 +1317,7 @@ async fn create_ticket_maps_renamed_fields() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([77])))
+        .with_body_from_request(echo_body_with(json!([77])))
         .create_async()
         .await;
 
@@ -1337,7 +1353,7 @@ async fn bulk_create_happy_path_markdown_and_subtask_link() {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"params": {"values": {"headline": "one", "description": "<p>desc <strong>b</strong></p>"}}}).to_string()))
         .with_status(200).with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([101]))).create_async().await;
+        .with_body_from_request(echo_body_with(json!([101]))).create_async().await;
     let _t2 = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
@@ -1346,7 +1362,7 @@ async fn bulk_create_happy_path_markdown_and_subtask_link() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([102])))
+        .with_body_from_request(echo_body_with(json!([102])))
         .create_async()
         .await;
 
@@ -1366,7 +1382,7 @@ async fn bulk_create_happy_path_markdown_and_subtask_link() {
     assert!(!is_err, "{:?}", parsed);
     assert_eq!(
         parsed["summary"],
-        json!({"total": 2, "created": 2, "failed": 0})
+        json!({"total": 2, "created": 2, "failed": 0, "unconfirmed": 0})
     );
     assert_eq!(parsed["results"][0]["id"], json!("101"));
 }
@@ -1394,7 +1410,7 @@ async fn bulk_create_accepts_bare_id_response_shape() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(42)))
+        .with_body_from_request(echo_body_with(json!(42)))
         .create_async()
         .await;
 
@@ -1432,7 +1448,7 @@ async fn bulk_create_accepts_string_id_response_shapes() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(["43"])))
+        .with_body_from_request(echo_body_with(json!(["43"])))
         .create_async()
         .await;
     let _b = server
@@ -1442,7 +1458,7 @@ async fn bulk_create_accepts_string_id_response_shapes() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!("44")))
+        .with_body_from_request(echo_body_with(json!("44")))
         .create_async()
         .await;
 
@@ -1483,7 +1499,9 @@ async fn bulk_create_soft_error_surfaces_msg() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"msg": "quota exceeded", "type": "error"})))
+        .with_body_from_request(echo_body_with(
+            json!({"msg": "quota exceeded", "type": "error"}),
+        ))
         .create_async()
         .await;
 
@@ -1496,7 +1514,17 @@ async fn bulk_create_soft_error_surfaces_msg() {
     let (is_err, parsed) = parse(&r);
     assert!(!is_err, "{:?}", parsed);
     assert_eq!(parsed["summary"]["failed"], json!(1));
-    assert_eq!(parsed["results"][0]["error"], json!("quota exceeded"));
+    // SPEC-020: a soft error inside a correlated success is a definite
+    // rejection — the server's msg still surfaces, wrapped in the
+    // rejection class.
+    assert!(
+        parsed["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("quota exceeded"),
+        "{}",
+        parsed
+    );
     m.assert();
 }
 
@@ -1520,7 +1548,7 @@ async fn bulk_create_partial_failure_summary() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([201])))
+        .with_body_from_request(echo_body_with(json!([201])))
         .create_async()
         .await;
     let _bad = server
@@ -1530,10 +1558,14 @@ async fn bulk_create_partial_failure_summary() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(
-            json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": "boom"}, "id": 2})
-                .to_string(),
-        )
+        .with_body_from_request(|req| {
+            let body: Value =
+                serde_json::from_slice(req.body().unwrap_or(&Vec::new())).unwrap_or(json!(null));
+            let id = body.get("id").cloned().unwrap_or(json!(null));
+            json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": "boom"}, "id": id})
+                .to_string()
+                .into_bytes()
+        })
         .create_async()
         .await;
     let _ok2 = server
@@ -1543,7 +1575,7 @@ async fn bulk_create_partial_failure_summary() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([203])))
+        .with_body_from_request(echo_body_with(json!([203])))
         .create_async()
         .await;
 
@@ -1564,7 +1596,7 @@ async fn bulk_create_partial_failure_summary() {
     assert!(!is_err, "{:?}", parsed);
     assert_eq!(
         parsed["summary"],
-        json!({"total": 3, "created": 2, "failed": 1})
+        json!({"total": 3, "created": 2, "failed": 1, "unconfirmed": 0})
     );
     assert!(parsed["results"][1]["error"]
         .as_str()
@@ -2330,7 +2362,7 @@ async fn dry_run_absent_executes_mutation() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([777])))
+        .with_body_from_request(echo_body_with(json!([777])))
         .create_async()
         .await;
 
@@ -2918,7 +2950,7 @@ async fn idempotency_replay_returns_cached_result_without_second_write() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([777])))
+        .with_body_from_request(echo_body_with(json!([777])))
         .expect(1)
         .create_async()
         .await;
@@ -2983,7 +3015,7 @@ async fn idempotency_failed_mutation_does_not_consume_the_key() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([888])))
+        .with_body_from_request(echo_body_with(json!([888])))
         .expect(1)
         .create_async()
         .await;
@@ -3027,7 +3059,7 @@ async fn idempotency_key_reused_across_tools_is_an_error() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([5])))
+        .with_body_from_request(echo_body_with(json!([5])))
         .expect(1)
         .create_async()
         .await;
@@ -3082,7 +3114,7 @@ async fn idempotency_dry_run_does_not_consume_the_key() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([9])))
+        .with_body_from_request(echo_body_with(json!([9])))
         .expect(1) // the dry-run makes no mutation call; the real one executes once
         .create_async()
         .await;
@@ -3130,7 +3162,7 @@ async fn idempotency_bulk_create_replays_whole_batch() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([31])))
+        .with_body_from_request(echo_body_with(json!([31])))
         .expect(2) // two items in the batch — once. The replay adds nothing.
         .create_async()
         .await;
@@ -4302,7 +4334,7 @@ async fn bulk_create_execution_envelope_carries_timeout_warning() {
         .expect(19)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(["42"])))
+        .with_body_from_request(echo_body_with(json!(["42"])))
         .create_async()
         .await;
 

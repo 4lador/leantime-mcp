@@ -1,10 +1,10 @@
 //! Cross-domain helpers shared by the tool modules.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::client::LeantimeClient;
 
-use super::{Handler, Tool, ToolAnnotations};
+use super::{error_result, ok_result, Handler, Tool, ToolAnnotations};
 
 /// The three reusable description fragments used across tool schemas.
 pub(super) const MARKDOWN_HINT: &str = "Markdown (## headings, lists, - [ ] checklists, **bold**, `code`, links) — converted to rich HTML for Leantime's editor";
@@ -13,6 +13,9 @@ pub(super) const ASSIGNMENT_HINT: &str =
     "You MUST ask the user who to assign to. Pass editorId or unassigned: true.";
 /// Schema description of the `idempotencyKey` parameter (mutation creates).
 pub(super) const IDEMPOTENCY_HINT: &str = "Reuse the same key to safely retry this exact call — a retried call with an already-succeeded key returns the original result without writing again. Generate a fresh key for each new logical operation";
+/// Creation tools journal unconfirmed outcomes too (SPEC-020): a replay of a
+/// retained uncertainty sends no mutation and resurfaces the uncertainty.
+pub(super) const TICKET_CREATION_IDEMPOTENCY_HINT: &str = "Reuse the same key for the same call to replay a retained result without writing again — including a retained unconfirmed outcome (no mutation is sent; reconcile with Leantime first). Generate a fresh key for each new logical operation";
 
 /// Idempotency gate for mutation handlers: `Ok(None)` = proceed (miss or no
 /// key), `Ok(Some(env))` = replay — return it directly, `Err(msg)` =
@@ -52,6 +55,59 @@ pub(super) fn idempotency_note(
 ) -> Option<String> {
     let key = key?;
     crate::idempotency::record(c.idempotency_dir(), key, tool, result).err()
+}
+
+/// Replay a recorded creation entry (SPEC-020): a retained unconfirmed
+/// outcome resurfaces as an ERROR envelope — no mutation is sent, and the
+/// recorded uncertainty is surfaced for reconciliation — while a confirmed
+/// result replays as a normal success envelope.
+pub(super) fn replay_creation_result(replay: &Value) -> Value {
+    match replay.get("unconfirmedCreation").and_then(Value::as_str) {
+        Some(message) => error_result(&format!(
+            "{message} — a previous call with this idempotencyKey was left unconfirmed; reconcile with Leantime before reusing a fresh key."
+        )),
+        None => ok_result(replay),
+    }
+}
+
+/// Run a creation through the hardened path and journal its outcome
+/// (SPEC-020): confirmed → `{id}` + journal; [`ApiError::UnconfirmedCreate`]
+/// → error envelope + `{"unconfirmedCreation": message}` journaled under the
+/// key (a same-key replay then sends NO mutation); any other error → plain
+/// error envelope.
+pub(super) async fn create_ticket_result(
+    c: &mut LeantimeClient,
+    values: Value,
+    key: Option<&str>,
+    tool: &'static str,
+) -> Value {
+    match c.create_ticket(values).await {
+        Ok(id) => {
+            let mut result = json!({ "id": id });
+            if let Some(w) = idempotency_note(c, key, tool, &result) {
+                result["idempotencyWarning"] = json!(w);
+            }
+            ok_result(&result)
+        }
+        Err(error @ crate::client::ApiError::UnconfirmedCreate(_)) => {
+            let message = error.to_string();
+            let mut result = error_result(&message);
+            if let Some(key) = key {
+                if let Some(w) = crate::idempotency::record(
+                    c.idempotency_dir(),
+                    key,
+                    tool,
+                    &json!({ "unconfirmedCreation": message }),
+                )
+                .err()
+                {
+                    result["idempotencyWarning"] = json!(w);
+                }
+            }
+            result
+        }
+        Err(e) => error_result(&e.to_string()),
+    }
 }
 
 /// Rate-limit note shown on bulk tools.
@@ -259,12 +315,12 @@ pub(super) fn execute_diff(
 
 /// Leantime services report errors as objects like `{msg, type: "error"}` —
 /// surface them as tool errors.
-pub(super) fn is_leantime_error(v: &Value) -> bool {
+pub(crate) fn is_leantime_error(v: &Value) -> bool {
     v.get("type").and_then(|t| t.as_str()) == Some("error") && v.get("msg").is_some()
 }
 
 /// Extract the `msg` field of a Leantime soft error.
-pub(super) fn leantime_error_msg(v: &Value) -> String {
+pub(crate) fn leantime_error_msg(v: &Value) -> String {
     v.get("msg")
         .and_then(|m| m.as_str())
         .unwrap_or("Leantime error")
