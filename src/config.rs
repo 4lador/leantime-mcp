@@ -170,7 +170,7 @@ fn active_instance_for_write() -> Result<String, std::io::Error> {
 
 /// Write a file with mode 0600 from the very first byte (no write-then-chmod
 /// race). On non-Unix, plain write (Windows ACLs apply). Shared with the
-/// harness writers (their configs can hold a plaintext key fallback).
+/// harness writers (their generated configs are 0600 too).
 pub(crate) fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {

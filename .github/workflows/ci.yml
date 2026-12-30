@@ -44,6 +44,19 @@ jobs:
         run: |
           ./target/release/leantmcp url set https://ci-instance.leantime.test
           ./target/release/leantmcp url show | grep -q "ci-instance"
+      - name: Setup opencode keyring-first flow (SPEC-021)
+        run: |
+          export HOME="$RUNNER_TEMP/setup-home"
+          rm -rf "$HOME" && mkdir -p "$HOME"
+          LEANTIME_URL=https://ci-instance.leantime.test LEANTIME_API_KEY="lt_ci_dummy_key_0123456789abcdef" \
+            ./target/release/leantmcp setup opencode
+          test -f "$HOME/.config/leantime/instances/default/api-key"
+          grep -q '{file:' "$HOME/.config/opencode/opencode.json"
+          if grep -q 'lt_ci_dummy_key' "$HOME/.config/opencode/opencode.json"; then
+            echo "plaintext key leaked into opencode.json" >&2; exit 1
+          fi
+      - name: install.sh PATH tests (SPEC-021)
+        run: bash tests/install_sh_test.sh
       - name: MCP handshake smoke test
         run: |
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' | \
@@ -109,6 +122,8 @@ jobs:
         run: |
           ./target/release/leantmcp url set https://ci-instance.leantime.test
           ./target/release/leantmcp url show | grep -q "ci-instance"
+      - name: install.sh PATH tests (SPEC-021)
+        run: bash tests/install_sh_test.sh
       - name: MCP handshake smoke test
         run: |
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' | \

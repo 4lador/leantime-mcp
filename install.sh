@@ -3,7 +3,10 @@ set -euo pipefail
 
 REPO="4lador/leantime-mcp"
 BINARY_NAME="leantmcp"
-INSTALL_DIR="${HOME}/.local/bin"
+INSTALL_DIR="${LEANTMCP_INSTALL_DIR:-${HOME}/.local/bin}"
+
+PATH_MARKER_START="# >>> leantime-mcp PATH >>>"
+PATH_MARKER_END="# <<< leantime-mcp PATH <<<"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
 
@@ -31,6 +34,61 @@ get_latest_version() {
   curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
     | grep '"tag_name"' \
     | sed -E 's/.*"tag_name":\s*"([^"]+)".*/\1/'
+}
+
+# Append an idempotent, marker-delimited PATH block to the shell rc files.
+# Existing content is preserved byte for byte; a second run adds nothing.
+persist_path() {
+  local dir="$1"
+  local line="export PATH=\"${dir}:\$PATH\""
+  local files=("${HOME}/.profile" "${HOME}/.bashrc")
+  [ -f "${HOME}/.zshrc" ] && files+=("${HOME}/.zshrc")
+
+  local f
+  for f in "${files[@]}"; do
+    if [ -f "$f" ] && grep -qF "$PATH_MARKER_START" "$f"; then
+      continue
+    fi
+    {
+      if [ -s "$f" ] && [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then
+        printf '\n'
+      fi
+      printf '%s\n%s\n%s\n' "$PATH_MARKER_START" "$line" "$PATH_MARKER_END"
+    } >> "$f"
+  done
+}
+
+# Cover non-login shells (`sh -c`, containers) that never read ~/.profile:
+# when a PATH directory is writable but does not already contain leantmcp,
+# symlink the binary there. Never overwrites an existing entry.
+symlink_into_path() {
+  local install_dir="$1"
+  local target="$2"
+  local dir existing
+  case ":${PATH}:" in
+    *":${install_dir}:"*) return 0 ;;
+  esac
+
+  while IFS= read -r dir; do
+    case "$dir" in
+      /*) ;;
+      *) continue ;;
+    esac
+    [ -d "$dir" ] || continue
+    [ -w "$dir" ] || continue
+    if [ -e "$dir/${BINARY_NAME}" ] || [ -L "$dir/${BINARY_NAME}" ]; then
+      existing="$(readlink "$dir/${BINARY_NAME}" 2>/dev/null || true)"
+      [ "$existing" = "$target" ] && return 0
+      continue
+    fi
+    if ln -s "$target" "$dir/${BINARY_NAME}" 2>/dev/null; then
+      info "Linked ${dir}/${BINARY_NAME} -> ${target}"
+      return 0
+    fi
+  done <<EOF
+$(printf '%s' "$PATH" | tr ':' '\n')
+EOF
+  return 1
 }
 
 main() {
@@ -83,15 +141,21 @@ main() {
 
   info "Installed ${BINARY_NAME} ${version} to ${dest}"
 
-  if ! echo "$PATH" | tr ':' '\n' | grep -q "^${INSTALL_DIR}$"; then
-    warn "Add ${INSTALL_DIR} to your PATH:"
-    echo ""
-    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
-    echo ""
+  persist_path "${INSTALL_DIR}"
+  if ! echo ":$PATH:" | grep -q ":${INSTALL_DIR}:"; then
+    if symlink_into_path "${INSTALL_DIR}" "${dest}"; then
+      :
+    else
+      warn "PATH updated in ~/.profile, ~/.bashrc (and ~/.zshrc if present)."
+      warn "Open a new shell or run: source ~/.profile"
+    fi
   fi
 
   info "Run '${BINARY_NAME} setup' to configure for opencode (default harness)"
   info "Other harnesses: '${BINARY_NAME} setup --help' — claude-code, claude-desktop, cursor, codex, hermes"
 }
 
-main "$@"
+# Sourced by tests (tests/install_sh_test.sh) without downloading anything.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

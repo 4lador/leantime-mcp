@@ -2,22 +2,151 @@ use serde_json::json;
 
 use crate::client::LeantimeClient;
 use crate::config;
+use crate::harness;
 
-/// Run the `leantmcp doctor` health check: keyring files, permissions,
-/// harness configs and live key validation.
-pub async fn run_doctor() {
-    let mut results: Vec<(String, String, String)> = Vec::new();
+/// One row of the `leantmcp doctor` report: (label, status, detail)
+/// where status is `"ok"`, `"warn"` or `"fail"`.
+pub type DoctorCheck = (String, String, String);
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.trim().is_empty())
+}
+
+/// Effective credentials for the live validation (env override → active
+/// keyring instance — same precedence as `serve`).
+fn effective_credentials() -> (Option<String>, Option<String>) {
+    let env_url = non_empty_env("LEANTIME_URL");
+    let env_key = non_empty_env("LEANTIME_API_KEY");
+    let active = config::active_instance();
+    let url = env_url.or_else(|| active.as_deref().and_then(config::read_url_for));
+    let key = env_key.or_else(|| active.as_deref().and_then(config::read_key_for));
+    (url, key)
+}
+
+/// Audit the global opencode config at its real location
+/// (`harness::opencode_global_path()`, `XDG_CONFIG_HOME` honoured) and warn
+/// about a stray legacy file at `~/.opencode/opencode.json` (SPEC-019).
+fn opencode_config_checks() -> Vec<DoctorCheck> {
+    let mut out = Vec::new();
+    let path = harness::opencode_global_path();
+
+    if !path.exists() {
+        out.push((
+            "global opencode config".into(),
+            "warn".into(),
+            format!("not found at {}", path.display()),
+        ));
+    } else {
+        let parsed = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        match parsed {
+            None => out.push((
+                "global opencode config".into(),
+                "warn".into(),
+                format!("{} — unreadable or not valid JSON", path.display()),
+            )),
+            Some(cfg) => {
+                let mode = config::file_mode(&path).unwrap_or_else(|| "acl".into());
+                let env = cfg.pointer("/mcp/leantime/environment");
+                let key = env
+                    .and_then(|e| e.get("LEANTIME_API_KEY"))
+                    .and_then(|v| v.as_str());
+                let url = env
+                    .and_then(|e| e.get("LEANTIME_URL"))
+                    .and_then(|v| v.as_str());
+                let instance = env
+                    .and_then(|e| e.get("LEANTIME_INSTANCE"))
+                    .and_then(|v| v.as_str());
+
+                if key.is_none() && url.is_none() {
+                    if let Some(profile) = instance {
+                        out.push((
+                            "global opencode config".into(),
+                            "ok".into(),
+                            format!(
+                                "{} (mode {}) — pinned instance {}",
+                                path.display(),
+                                mode,
+                                profile
+                            ),
+                        ));
+                    } else if cfg.pointer("/mcp/leantime").is_some() {
+                        out.push((
+                            "global opencode config".into(),
+                            "ok".into(),
+                            format!(
+                                "{} (mode {}) — bare command (credentials resolved from the keyring)",
+                                path.display(),
+                                mode
+                            ),
+                        ));
+                    } else {
+                        out.push((
+                            "global opencode config".into(),
+                            "warn".into(),
+                            format!(
+                                "{} (mode {}) — no 'leantime' server entry — run: leantmcp setup",
+                                path.display(),
+                                mode
+                            ),
+                        ));
+                    }
+                } else {
+                    let kind = |v: Option<&str>| match v {
+                        None => "absent",
+                        Some(s) if s.starts_with("{file:") => "pointer",
+                        Some(_) => "plaintext",
+                    };
+                    let all_pointers = key.map(|s| s.starts_with("{file:")).unwrap_or(true)
+                        && url.map(|s| s.starts_with("{file:")).unwrap_or(true);
+                    out.push((
+                        "global opencode config".into(),
+                        if all_pointers {
+                            "ok".into()
+                        } else {
+                            "warn".into()
+                        },
+                        format!(
+                            "{} (mode {}) — key: {}, url: {}",
+                            path.display(),
+                            mode,
+                            kind(key),
+                            kind(url)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // SPEC-019 legacy path: warn-only, never audited as the active config.
+    let legacy = config::home_dir().join(".opencode/opencode.json");
+    if legacy != path && legacy.exists() {
+        out.push((
+            "legacy opencode config".into(),
+            "warn".into(),
+            format!(
+                "{} — written by leantime-mcp ≤ 2.10.4; opencode never reads it there. Check it and delete it.",
+                legacy.display()
+            ),
+        ));
+    }
+
+    out
+}
+
+/// Local-only health checks (keyring files, permissions, harness configs).
+/// No network call — `run_doctor` layers the live key validation on top.
+pub fn local_checks() -> Vec<DoctorCheck> {
+    let mut results: Vec<DoctorCheck> = Vec::new();
 
     // Env overrides win over the keyring everywhere below (same semantics as
     // serve). When they fully provide credentials, keyring gaps are surfaced
     // as warnings instead of failures — an env-driven run (CI, e2e) must not
     // fail health checks for a keyring it deliberately doesn't use.
-    let env_url = std::env::var("LEANTIME_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_key = std::env::var("LEANTIME_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let env_url = non_empty_env("LEANTIME_URL");
+    let env_key = non_empty_env("LEANTIME_API_KEY");
     let env_complete = env_url.is_some() && env_key.is_some();
     let keyring_severity = |fail: &str| -> String {
         if env_complete {
@@ -116,19 +245,10 @@ pub async fn run_doctor() {
         ));
     }
 
-    // Instance URL + live key validation. Env overrides win (same semantics
-    // as serve) — `LEANTIME_URL`/`LEANTIME_API_KEY` target a different
-    // instance than the keyring's active profile, e.g. in CI and e2e runs.
-    let active_url = env_url.clone().or_else(|| {
-        active_ref
-            .map(String::as_str)
-            .and_then(config::read_url_for)
-    });
-    let active_key = env_key.or_else(|| {
-        active_ref
-            .map(String::as_str)
-            .and_then(config::read_key_for)
-    });
+    // Instance URL. Env overrides win (same semantics as serve) —
+    // `LEANTIME_URL`/`LEANTIME_API_KEY` target a different instance than the
+    // keyring's active profile, e.g. in CI and e2e runs.
+    let (active_url, _) = effective_credentials();
     match &active_url {
         Some(url) => {
             let via = if env_url.is_some() { " (env)" } else { "" };
@@ -141,6 +261,20 @@ pub async fn run_doctor() {
         None => results.push(("instance URL".into(), "warn".into(), "not found".into())),
     }
 
+    // Global opencode config (real location + legacy warn)
+    results.extend(opencode_config_checks());
+
+    results
+}
+
+/// Run the `leantmcp doctor` health check: keyring files, permissions,
+/// harness configs and live key validation.
+pub async fn run_doctor() {
+    let mut results = local_checks();
+
+    // Live key validation (network) — kept out of local_checks so the local
+    // audit stays unit-testable without a server.
+    let (active_url, active_key) = effective_credentials();
     if let (Some(url), Some(key)) = (&active_url, &active_key) {
         let mut c = LeantimeClient::new(url, key);
         match c.call("users.getAll", json!({})).await {
@@ -154,45 +288,6 @@ pub async fn run_doctor() {
             }
             Err(e) => results.push(("key validation".into(), "fail".into(), e.to_string())),
         }
-    }
-
-    // Global opencode config
-    let global_config = config::home_dir().join(".opencode").join("opencode.json");
-    if global_config.exists() {
-        if let Ok(content) = std::fs::read_to_string(&global_config) {
-            if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&content) {
-                let env = cfg.pointer("/mcp/leantime/environment");
-                let key_is_ptr = env
-                    .and_then(|e| e.get("LEANTIME_API_KEY"))
-                    .and_then(|k| k.as_str())
-                    .map(|s| s.starts_with("{file:"))
-                    .unwrap_or(false);
-                let url_is_ptr = env
-                    .and_then(|e| e.get("LEANTIME_URL"))
-                    .and_then(|u| u.as_str())
-                    .map(|s| s.starts_with("{file:"))
-                    .unwrap_or(false);
-                let mode = config::file_mode(&global_config).unwrap_or_else(|| "acl".into());
-                let all = key_is_ptr && url_is_ptr;
-                results.push((
-                    "global opencode config".into(),
-                    if all { "ok".into() } else { "warn".into() },
-                    format!(
-                        "{} (mode {}) — key: {}, url: {}",
-                        global_config.display(),
-                        mode,
-                        if key_is_ptr { "pointer" } else { "plaintext" },
-                        if url_is_ptr { "pointer" } else { "plaintext" }
-                    ),
-                ));
-            }
-        }
-    } else {
-        results.push((
-            "global opencode config".into(),
-            "warn".into(),
-            "not found".into(),
-        ));
     }
 
     // Print

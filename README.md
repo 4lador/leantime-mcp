@@ -99,7 +99,7 @@ Your Leantime API key: **My Account → API Keys → Generate** on your instance
 | Cursor | global | `~/.cursor/mcp.json` |
 | Codex | global | `~/.codex/config.toml` |
 
-Every generated config is a **bare command with no credentials** — the binary resolves them from the keyring at startup. Project-scoped setups, `--scope`/`--instance`/`--name` options and multiple instances: see [Harness setup](docs/harness-setup.md).
+Every generated config contains **no credentials**: opencode gets `{file:…}` pointers, the other harnesses a bare command — the binary resolves them from the keyring at startup. Project-scoped setups, `--scope`/`--instance`/`--name` options and multiple instances: see [Harness setup](docs/harness-setup.md).
 
 ## Configuration
 

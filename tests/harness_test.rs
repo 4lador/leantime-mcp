@@ -189,48 +189,165 @@ fn setup_opencode_project_with_keyring_pointer() {
 }
 
 #[test]
-fn setup_opencode_fresh_key_warns_plaintext() {
+fn setup_opencode_fresh_key_stores_in_keyring_and_points() {
     let dir = scratch("oc-fresh");
     let _guard = set_home(&dir);
+    std::env::remove_var("XDG_CONFIG_HOME");
 
-    std::env::set_var("LEANTIME_URL", "https://fresh.example");
+    std::env::set_var("LEANTIME_URL", "https://fresh.example/");
     std::env::set_var("LEANTIME_API_KEY", "lt_fresh_key");
 
     let cwd = std::env::current_dir().unwrap();
     std::env::set_current_dir(&dir).unwrap();
-
-    let r = harness::setup_opencode(false, "leantime", &None);
-    assert!(r.ok);
-    assert!(r.message.contains("PLAINTEXT"), "{}", r.message);
-    assert!(r.message.contains("[DEPRECATED]"), "{}", r.message);
-    assert!(r.message.contains("leantmcp key set"), "{}", r.message);
-    // The hint must use the CURRENT setup syntax: "setup global"/"setup
-    // project" died with the 2.x harness overhaul (SPEC-017 follow-up — the
-    // old hint formatted the dead subcommand back in).
-    assert!(
-        r.message
-            .contains("leantmcp setup opencode --scope project"),
-        "{}",
-        r.message
-    );
-    assert!(!r.message.contains("setup global"), "{}", r.message);
-
-    let v = read_json(&dir.join("opencode.json"));
-    assert_eq!(
-        v["mcp"]["leantime"]["environment"]["LEANTIME_API_KEY"],
-        "lt_fresh_key"
-    );
-
-    // The URL was persisted to the keyring and gets a pointer.
-    assert_eq!(config::read_url().as_deref(), Some("https://fresh.example"));
-    assert!(v["mcp"]["leantime"]["environment"]["LEANTIME_URL"]
-        .as_str()
-        .unwrap()
-        .starts_with("{file:"));
-
+    let r = harness::setup_opencode(true, "leantime", &None);
     std::env::set_current_dir(cwd).unwrap();
     std::env::remove_var("LEANTIME_URL");
     std::env::remove_var("LEANTIME_API_KEY");
+
+    assert!(r.ok, "{}", r.message);
+    // SPEC-021: keyring-first — no plaintext fallback, no deprecation path.
+    assert!(!r.message.contains("PLAINTEXT"), "{}", r.message);
+    assert!(!r.message.contains("DEPRECATED"), "{}", r.message);
+    assert!(!r.message.contains("key set"), "{}", r.message);
+    assert!(
+        r.message.contains(&config::mask_key("lt_fresh_key")),
+        "{}",
+        r.message
+    );
+    assert!(
+        !r.message.contains("lt_fresh_key"),
+        "the full API key must never appear in the message: {}",
+        r.message
+    );
+
+    assert_eq!(config::read_key().as_deref(), Some("lt_fresh_key"));
+    assert_eq!(config::read_url().as_deref(), Some("https://fresh.example"));
+
+    let cfg_path = dir.join(".config/opencode/opencode.json");
+    assert!(cfg_path.exists());
+    let v = read_json(&cfg_path);
+    let env = &v["mcp"]["leantime"]["environment"];
+    let key = env["LEANTIME_API_KEY"].as_str().unwrap();
+    let url = env["LEANTIME_URL"].as_str().unwrap();
+    assert!(key.starts_with("{file:"), "{key}");
+    assert!(url.starts_with("{file:"), "{url}");
+
+    let key_file = key.trim_start_matches("{file:").trim_end_matches('}');
+    assert_eq!(std::fs::read_to_string(key_file).unwrap(), "lt_fresh_key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn setup_opencode_existing_keyring_key_untouched() {
+    let dir = scratch("oc-keep");
+    let _guard = set_home(&dir);
+    config::write_url("https://keep.example").unwrap();
+    config::write_key("lt_kept_key").unwrap();
+
+    let r = harness::setup_opencode(true, "leantime", &None);
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(config::read_key().as_deref(), Some("lt_kept_key"));
+    assert!(
+        !r.message.contains("stored in the keyring"),
+        "{}",
+        r.message
+    );
+    assert!(!r.message.contains("replaced"), "{}", r.message);
+
+    let v = read_json(&harness::opencode_global_path());
+    let key = v["mcp"]["leantime"]["environment"]["LEANTIME_API_KEY"]
+        .as_str()
+        .unwrap();
+    let key_file = key.trim_start_matches("{file:").trim_end_matches('}');
+    assert_eq!(std::fs::read_to_string(key_file).unwrap(), "lt_kept_key");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn setup_opencode_env_key_replaces_stored_key() {
+    let dir = scratch("oc-replace");
+    let _guard = set_home(&dir);
+    config::write_url("https://replace.example").unwrap();
+    config::write_key("lt_old_key").unwrap();
+    std::env::set_var("LEANTIME_API_KEY", "lt_newer_key");
+
+    let r = harness::setup_opencode(true, "leantime", &None);
+    std::env::remove_var("LEANTIME_API_KEY");
+
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(config::read_key().as_deref(), Some("lt_newer_key"));
+    assert!(r.message.contains("replaced"), "{}", r.message);
+    assert!(
+        r.message.contains(&config::mask_key("lt_newer_key")),
+        "{}",
+        r.message
+    );
+    assert!(!r.message.contains("lt_newer_key"), "{}", r.message);
+
+    let v = read_json(&harness::opencode_global_path());
+    let key = v["mcp"]["leantime"]["environment"]["LEANTIME_API_KEY"]
+        .as_str()
+        .unwrap();
+    assert!(key.starts_with("{file:"), "{key}");
+    let key_file = key.trim_start_matches("{file:").trim_end_matches('}');
+    assert_eq!(std::fs::read_to_string(key_file).unwrap(), "lt_newer_key");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn setup_opencode_keyring_write_failure_is_error() {
+    let dir = scratch("oc-keyfail");
+    let _guard = set_home(&dir);
+    // Make the key file path a directory so the URL write succeeds but the
+    // key write fails — portable (no chmod needed, works on Windows too).
+    let key_path = config::secret_path(Some("default"));
+    std::fs::create_dir_all(&key_path).unwrap();
+    std::env::set_var("LEANTIME_URL", "https://fail.example");
+    std::env::set_var("LEANTIME_API_KEY", "lt_fail_key");
+
+    let r = harness::setup_opencode(true, "leantime", &None);
+    std::env::remove_var("LEANTIME_URL");
+    std::env::remove_var("LEANTIME_API_KEY");
+
+    assert!(!r.ok, "{}", r.message);
+    assert!(r.message.contains("API key"), "{}", r.message);
+    let cfg_path = dir.join(".config/opencode/opencode.json");
+    assert!(
+        !cfg_path.exists(),
+        "opencode config must not be written when the keyring write fails"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn setup_opencode_project_scope_never_plaintext() {
+    let dir = scratch("oc-project-fresh");
+    let _guard = set_home(&dir);
+    std::env::set_var("LEANTIME_URL", "https://project.example");
+    std::env::set_var("LEANTIME_API_KEY", "lt_project_key");
+
+    let cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let r = harness::setup_opencode(false, "leantime", &None);
+    std::env::set_current_dir(cwd).unwrap();
+    std::env::remove_var("LEANTIME_URL");
+    std::env::remove_var("LEANTIME_API_KEY");
+
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(config::read_key().as_deref(), Some("lt_project_key"));
+    let v = read_json(&dir.join("opencode.json"));
+    let key = v["mcp"]["leantime"]["environment"]["LEANTIME_API_KEY"]
+        .as_str()
+        .unwrap();
+    assert!(key.starts_with("{file:"), "{key}");
+    assert!(!r.message.contains("PLAINTEXT"), "{}", r.message);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

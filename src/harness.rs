@@ -1,8 +1,9 @@
 //! Harness setup — writes MCP server configs for the common harnesses.
 //!
 //! Two families:
-//! - opencode (global/project): `{file:...}` pointers when the key already
-//!   lives in the keyring — no plaintext secret in the config.
+//! - opencode (global/project): keyring-first — URL and key are persisted in
+//!   the 0600 keyring, the config only holds `{file:...}` pointers (no
+//!   plaintext secret ever lands in a config).
 //! - claude-code / claude-desktop / cursor / codex / hermes: a BARE COMMAND
 //!   with no environment block. The binary resolves credentials from the
 //!   keyring (~/.config/leantime/) at startup, so no secret ever lands in
@@ -213,9 +214,9 @@ fn read_json(path: &std::path::Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// Write a file with mode 0600 from the first byte (no 0644 window — the
-/// opencode fallback may hold a plaintext API key). Belt-and-braces chmod
-/// enforces 0600 even on pre-existing files. (Shared implementation in config.)
+/// Write a file with mode 0600 from the first byte (no 0644 window —
+/// harness configs are private too). Belt-and-braces chmod enforces 0600
+/// even on pre-existing files. (Shared implementation in config.)
 fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     config::write_private_file(path, content)
 }
@@ -229,6 +230,7 @@ fn write_json_0600(path: &std::path::Path, v: &Value) -> std::io::Result<()> {
 
 /// Merge `mcpServers.<name> = { command, env? }` into a JSON config (bare
 /// command — the binary resolves credentials from the keyring at startup).
+/// Writes are 0600 from the first byte (shared private-file helper).
 pub fn write_mcp_json(
     path: &std::path::Path,
     name: &str,
@@ -411,9 +413,10 @@ pub fn setup_hermes(server_name: &str, pinned: &Option<String>) -> HarnessResult
 
 // ---------------------------------------------------------------- opencode
 
-/// Setup for opencode (global or project scope). Without `--instance`, uses
-/// {file:...} pointers when the key already lives in the keyring — no
-/// plaintext secret. With `--instance PROFILE`, emits a bare command +
+/// Setup for opencode (global or project scope). Without `--instance`,
+/// resolves URL and key (env > keyring > prompt), persists both in the
+/// keyring (0600) and writes only `{file:...}` pointers — no secret ever
+/// lands in the config. With `--instance PROFILE`, emits a bare command +
 /// `LEANTIME_INSTANCE` env: the binary resolves the pinned keyring profile
 /// at startup.
 pub fn setup_opencode(global: bool, server_name: &str, pinned: &Option<String>) -> HarnessResult {
@@ -494,24 +497,41 @@ pub fn setup_opencode(global: bool, server_name: &str, pinned: &Option<String>) 
         return HarnessResult::err("Could not write the instance URL to the keyring.");
     }
 
-    // When the key already lives in the secret file, store only a {file:...}
-    // pointer in the config — opencode substitutes file contents natively.
+    // Keyring-first: whatever setup resolved for the key (env > prompt >
+    // existing keyring) is persisted in the 0600 keyring before any config
+    // is written. The config only ever holds a {file:...} pointer — no
+    // plaintext fallback. A different key supplied via env replaces the
+    // stored one (what setup resolves is what it persists).
+    let mut key_note = String::new();
+    if !api_key.is_empty() {
+        let stored_key = config::read_key();
+        if stored_key.as_deref() != Some(api_key.as_str()) {
+            if let Err(e) = config::write_key(&api_key) {
+                return HarnessResult::err(format!(
+                    "Could not write the API key to the keyring ({}).",
+                    e
+                ));
+            }
+            key_note = if stored_key.is_some() {
+                format!(
+                    "\n✓ API key replaced in the keyring ({}).",
+                    config::mask_key(&api_key)
+                )
+            } else {
+                format!(
+                    "\n✓ API key stored in the keyring ({}).",
+                    config::mask_key(&api_key)
+                )
+            };
+        }
+    }
+
     // Pointers resolve through the ACTIVE instance (created above by write_url).
     let inst = config::active_instance();
-    let stored_key = config::read_key();
-    let key_value = match (&stored_key, api_key.is_empty()) {
-        (Some(_), true) => format!(
-            "{{file:{}}}",
-            config::secret_path(inst.as_deref()).display()
-        ),
-        (Some(stored), false) if stored == &api_key => {
-            format!(
-                "{{file:{}}}",
-                config::secret_path(inst.as_deref()).display()
-            )
-        }
-        _ => api_key.clone(),
-    };
+    let key_value = format!(
+        "{{file:{}}}",
+        config::secret_path(inst.as_deref()).display()
+    );
     let url_value = format!(
         "{{file:{}}}",
         config::instance_url_path(inst.as_deref()).display()
@@ -555,19 +575,11 @@ pub fn setup_opencode(global: bool, server_name: &str, pinned: &Option<String>) 
         return HarnessResult::err(format!("Could not write {}", path.display()));
     }
 
-    let mut message = format!("Written to {}", path.display());
-    if !key_value.starts_with("{file:") {
-        message.push_str(&format!(
-            "\n! [DEPRECATED] The API key was stored in PLAINTEXT in {}. This fallback exists for\n  bootstrapping only and will be removed in a future version.\n  Migrate now: run 'leantmcp key set' (stores the key in the 0600 keyring),\n  then re-run 'leantmcp setup{}' — the config then only holds a {{file:}} pointer, no secret.",
-            path.display(),
-            // Current syntax only: bare `setup` IS opencode + global scope;
-            // "setup global"/"setup project" died with the 2.x harness setup
-            // overhaul. The old hint formatted the dead subcommand back in —
-            // caught live on the SPEC-017 test machine once the PATH fix
-            // let the command through.
-            if global { "" } else { " opencode --scope project" }
-        ));
-    }
+    let mut message = format!(
+        "Written to {} — keyring-first: config holds only {{file:}} pointers, no secret.",
+        path.display()
+    );
+    message.push_str(&key_note);
 
     if let Some(note) = opencode_legacy_note() {
         message.push_str(&note);

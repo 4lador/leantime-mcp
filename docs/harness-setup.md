@@ -66,18 +66,17 @@ Layout: a `default` file naming the active profile, and one
 `instance-url`. Harness configs never hold the secret itself — they hold a
 `{file:…}` pointer that the binary resolves at startup.
 
-Two bootstrap paths — pick one:
+Two equivalent ways in — both keyring-first, no secret ever lands in a
+harness config:
 
-1. **Recommended** — credentials first, pointers everywhere:
-   `leantmcp url set …` + `leantmcp key set`, then `leantmcp setup <harness>`.
-   Every generated config only ever contains pointers — no plaintext
-   secret anywhere.
-2. **Quickstart** — `leantmcp setup` directly: it prompts for the URL and
-   the key and, when the keyring has no entry yet, falls back to storing
-   the key **in plaintext inside the harness config** (a bootstrapping
-   crutch, loudly deprecated in the output). Migrate immediately:
-   `leantmcp key set`, then re-run the same `setup` command — the config
-   becomes a pointer.
+1. **Credentials first**: `leantmcp url set …` + `leantmcp key set`, then
+   `leantmcp setup <harness>`. Every generated opencode config holds
+   `{file:…}` pointers, the other harnesses a bare command.
+2. **Quickstart**: `leantmcp setup <harness>` directly — it prompts for the
+   URL and the key (or reads `LEANTIME_URL`/`LEANTIME_API_KEY`), stores both
+   in the 0600 keyring, then writes only pointers. A key supplied via
+   `LEANTIME_API_KEY` that differs from the stored one replaces it in the
+   keyring.
 
 Threat model, honestly: the files protect against other local users (Unix
 mode `0600`; Windows inherits the profile's ACLs — only you, SYSTEM and
