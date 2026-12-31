@@ -207,7 +207,7 @@ pub fn topological_sort(tickets: &[Value]) -> (Vec<Value>, Vec<String>) {
     let mut remaining: Vec<Value> = Vec::new();
 
     for t in tickets {
-        let dep = t.get("dependingTicketId").map(&id_str).unwrap_or_default();
+        let dep = t.get("dependingTicketId").map(id_str).unwrap_or_default();
         let dep_clean = dep.trim().to_string();
         if dep_clean.is_empty() || dep_clean == "0" || dep_clean == "null" {
             sorted.push(t.clone());
@@ -558,7 +558,7 @@ pub fn plan_restore(backup: &Value) -> RestorePlan {
     let subtask_count = tickets
         .iter()
         .filter(|t| {
-            let dep = t.get("dependingTicketId").map(&id_of).unwrap_or_default();
+            let dep = t.get("dependingTicketId").map(id_of).unwrap_or_default();
             !dep.trim().is_empty() && dep.trim() != "0" && dep.trim() != "null"
         })
         .count();
@@ -776,7 +776,7 @@ pub async fn execute_restore(
                 let new_id = r
                     .as_array()
                     .and_then(|a| a.first())
-                    .map(&id_str)
+                    .map(id_str)
                     .unwrap_or_default();
                 sprint_map.insert(old_id, new_id);
                 sprint_created += 1;
@@ -843,14 +843,14 @@ pub async fn execute_restore(
         }
 
         // Remap milestone reference (handles both string and integer IDs)
-        let old_ms = t.get("milestoneid").map(&id_str).unwrap_or_default();
+        let old_ms = t.get("milestoneid").map(id_str).unwrap_or_default();
         if !old_ms.is_empty() && old_ms != "0" {
             if let Some(new_ms) = ms_map.get(&old_ms) {
                 values["milestoneid"] = json!(new_ms);
             }
         }
         // Also check "milestoneId" (camelCase from some API versions)
-        let old_ms2 = t.get("milestoneId").map(&id_str).unwrap_or_default();
+        let old_ms2 = t.get("milestoneId").map(id_str).unwrap_or_default();
         if !old_ms2.is_empty() && old_ms2 != "0" {
             if let Some(new_ms) = ms_map.get(&old_ms2) {
                 values["milestoneid"] = json!(new_ms);
@@ -858,7 +858,7 @@ pub async fn execute_restore(
         }
 
         // Remap sprint reference (handles both string and integer IDs)
-        let old_sp = t.get("sprint").map(&id_str).unwrap_or_default();
+        let old_sp = t.get("sprint").map(id_str).unwrap_or_default();
         if !old_sp.is_empty() && old_sp != "0" {
             if let Some(new_sp) = sprint_map.get(&old_sp) {
                 values["sprint"] = json!(new_sp);
@@ -866,7 +866,7 @@ pub async fn execute_restore(
         }
 
         // Remap parent ticket (dependingTicketId, handles both types)
-        let old_dep = t.get("dependingTicketId").map(&id_str).unwrap_or_default();
+        let old_dep = t.get("dependingTicketId").map(id_str).unwrap_or_default();
         if !old_dep.is_empty() && old_dep != "0" {
             if let Some(new_dep) = ticket_map.get(&old_dep) {
                 values["dependingTicketId"] = json!(new_dep);
