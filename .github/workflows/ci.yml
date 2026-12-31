@@ -46,8 +46,7 @@ jobs:
           ./target/release/leantmcp url show | grep -q "ci-instance"
       - name: Setup opencode keyring-first flow (SPEC-021)
         run: |
-          export HOME="$RUNNER_TEMP/setup-home"
-          rm -rf "$HOME" && mkdir -p "$HOME"
+          rm -rf "$HOME/.config/leantime" "$HOME/.config/opencode"
           LEANTIME_URL=https://ci-instance.leantime.test LEANTIME_API_KEY="lt_ci_dummy_key_0123456789abcdef" \
             ./target/release/leantmcp setup opencode
           test -f "$HOME/.config/leantime/instances/default/api-key"
