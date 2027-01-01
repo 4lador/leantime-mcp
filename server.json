@@ -9,12 +9,12 @@
     "id": "1226618766"
   },
   "websiteUrl": "https://github.com/4lador/leantime-mcp",
-  "version": "2.10.6",
+  "version": "2.10.7",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "leantime-mcp",
-      "version": "2.10.6",
+      "version": "2.10.7",
       "transport": {
         "type": "stdio"
       },
