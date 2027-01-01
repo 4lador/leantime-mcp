@@ -114,7 +114,8 @@ Leantime RPC error [-32001]: You are not allowed to perform this action. — per
   `key role: …`, and a small capability report). Capabilities are discovered
   from the responses — a permission refusal (`-32001`) or a missing method
   (`-32601`) triggers a project-scoped fallback or a graceful degradation
-  with a warning, never a guessed role check.
+  with a warning, never a guessed role check. The tested-version matrix is
+  in [compatibility.md](compatibility.md).
 
 ### `leantmcp doctor`
 

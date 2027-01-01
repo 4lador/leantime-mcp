@@ -106,6 +106,10 @@ choices and project scoping for an agent are covered in
 
 Every generated config contains **no credentials**: opencode gets `{file:…}` pointers, the other harnesses a bare command — the binary resolves them from the keyring at startup. Project-scoped setups, `--scope`/`--instance`/`--name` options and multiple instances: see [Harness setup](docs/harness-setup.md).
 
+## Compatibility
+
+Tested against Leantime **3.7.3**, **3.13.2**, **3.18.0**, **3.19.1** and the floating `:latest` image. See [Leantime compatibility](docs/compatibility.md) for what each pin exercises and how to reproduce the matrix locally (`scripts/e2e-matrix.sh`).
+
 ## Configuration
 
 Credentials live in named instance profiles — `~/.config/leantime/instances/<name>/` (`api-key`, mode 0600, and `instance-url`), with a `default` file naming the default. The key is read from the keyring file or environment — it is not accepted as a command-line argument (shell history) and is not logged; key commands are CLI-only and are not exposed as MCP tools.
