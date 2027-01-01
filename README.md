@@ -13,7 +13,7 @@
 
 An unofficial [Model Context Protocol](https://modelcontextprotocol.io/) server for [Leantime](https://leantime.io/), designed agent-first: it lets LLM tools (opencode, Claude Code, Claude Desktop, Cursor, Codex, or any MCP client) work on your Leantime projects through 43 tools with dry-run validation, bulk operations, backup/restore and one-call project context.
 
-It is an independent, open-source integration — stdio only, running locally with your own API key and your own instance. It does not aim to replace Leantime's official offerings; if you want vendor-supported integrations, use those.
+It is an independent, open-source integration — stdio only, running locally with your own Leantime credential (API key or personal access token) and your own instance. It does not aim to replace Leantime's official offerings; if you want vendor-supported integrations, use those.
 
 **~3 MB self-contained binary** (rustls — no system OpenSSL), **~1.2 ms median startup** and **~5 MB idle memory** (VmRSS after handshake — measured on a Linux x86_64 dev machine, n=100 spawns).
 
@@ -89,7 +89,12 @@ leantmcp setup <your-harness>                         # writes the config
 leantmcp doctor                                       # verify everything end-to-end
 ```
 
-Your Leantime API key: **My Account → API Keys → Generate** on your instance.
+Your Leantime credential: either a **personal access token** (*My Profile →
+Personal Access Tokens*, for your own assistant — sent as `Authorization:
+Bearer …`) or an **API key** (*Company Settings → API Keys*, `lt_…`, for
+shared automations). `leantmcp` picks the right header automatically. Role
+choices and project scoping for an agent are covered in
+[Credentials, API keys and roles](docs/api-key.md).
 
 | Harness | Default scope | Config file |
 |---|---|---|
@@ -108,20 +113,22 @@ Credentials live in named instance profiles — `~/.config/leantime/instances/<n
 ```bash
 leantmcp url show          # resolved URL + where it comes from
 leantmcp key show          # masked display (lt_h13…Fc3O)
-leantmcp key test          # live validation against the instance
+leantmcp key test          # live health check: reachable + Leantime version
 leantmcp key rotate        # mint a new key (same role), verify it live, replace the stored one
 leantmcp instance add …    # multiple Leantime instances (see Harness setup)
 ```
+
+`leantmcp doctor` also reports the Leantime version, the key's role and a small read-only capability report — the role guidance for agents is in [Credentials, API keys and roles](docs/api-key.md).
 
 `LEANTIME_URL` / `LEANTIME_API_KEY` environment variables remain available as per-run overrides; `LEANTIME_INSTANCE` selects a profile. Resolution order: env (explicit override) → `LEANTIME_INSTANCE` profile → the `default` file.
 
 ## Safety
 
-This software is provided without warranty (MIT). It drives Leantime with your API key on your behalf — **back up your Leantime data** before letting agents operate on it.
+This software is provided without warranty (MIT). It drives Leantime with your Leantime credential (API key or personal access token) on your behalf — **back up your Leantime data** before letting agents operate on it.
 
 - **Deletes are confirm-gated** (`confirm: true` required by default; `LEANTIME_MCP_DESTRUCTIVE_POLICY=deny` refuses them outright, `allow` skips the gate for CI). Project hiding/deletion is intentionally not exposed.
 - **Dry runs**: every mutation tool accepts `dryRun: true` — validations run, updates resolve `from → to` values (with status labels), bulk tools return per-item previews, and no write request is sent. Agent guidance is built into the tool descriptions on a three-tier policy: direct execution for explicit values, dry-run-then-confirm when the agent chose the values itself, dry-run mandated for bulk.
-- **Assignment is mandatory** on ticket/milestone creation (`editorId` validated against the real user list, or an explicit `unassigned: true`).
+- **Assignment is mandatory** on ticket/milestone creation (`editorId` validated against the real user list — or the project's users when the key cannot list all users, Leantime ≥ 3.19 non-admin roles; never blocking the write: an unverifiable `editorId` is accepted with an `assignmentWarning`). **Least privilege by default**: `users.getAll` is not called when no `editorId` needs checking, clients fall back to project data, and permission refusals return actionable messages naming the missing role/scope — see [Credentials, API keys and roles](docs/api-key.md).
 - **Tool management**: disabled tools are omitted from `tools/list` (no context-window cost) and calling one is refused with an actionable error. Read-only mode: `leantmcp tools disable all && leantmcp tools enable readonly`. State is stored per instance profile.
 - **Backup-first**: `leantime_backup_project` (MCP) or `leantmcp backup` (CLI) snapshot a project cheaply — agents are instructed to use it before bulk modifications. See [Backup & recovery](docs/backup-restore.md).
 
@@ -161,8 +168,8 @@ Raw HTML in descriptions is escaped before reaching Leantime — it renders as l
 | `leantime_create_project` | Create a project (Markdown details, clientId required) |
 | `leantime_update_project` | Update a project (patch — only provided fields change) |
 | `leantime_find_projects` | Search projects by name |
-| `leantime_list_project_users` | List users assigned to a project (valid editorId candidates) |
-| `leantime_list_clients` | List clients (clientId needed to create projects) |
+| `leantime_list_project_users` | List users assigned to a project — the valid editorId candidates |
+| `leantime_list_clients` | List clients (clientId needed to create projects; for non-admin keys the connector derives the list from visible projects) |
 
 **Tickets**
 
@@ -195,7 +202,7 @@ Raw HTML in descriptions is escaped before reaching Leantime — it renders as l
 |------|-------------|
 | `leantime_log_time` | Log hours on a ticket (`add` accumulates, `set` is idempotent; `dryRun` supported) |
 | `leantime_get_ticket_time` | Total and per-day booked time for a ticket |
-| `leantime_list_timesheets` | List time entries between two dates |
+| `leantime_list_timesheets` | List time entries between two dates (everyone's time needs the Company Manager role or higher) |
 | `leantime_delete_timesheet_entry` | Delete a time entry (confirm-gated) |
 
 **Milestones**
@@ -222,7 +229,7 @@ Raw HTML in descriptions is escaped before reaching Leantime — it renders as l
 
 | Tool | Description |
 |------|-------------|
-| `leantime_list_users` | List all users (id, name) — for assignment |
+| `leantime_list_users` | List all users (id, name) — Administrator role on Leantime ≥ 3.19; for assignment prefer `leantime_list_project_users` |
 
 **Bulk operations**
 

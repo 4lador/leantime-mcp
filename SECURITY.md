@@ -31,7 +31,7 @@ Also see the [RustSec advisories database](https://rustsec.org/advisories/) — 
 ## Security-relevant design
 
 - Raw HTML in Markdown input is escaped before reaching Leantime — it is not injected as markup into rich-text fields. Link URLs are allowlisted (http/https/mailto).
-- The API key lives in a single local keyring file (created mode 0600 on POSIX — no plaintext window; user-profile ACLs on Windows). It is not logged, not echoed in full, and not included in tool responses.
+- The API key (or personal access token) lives in a single local keyring file (created mode 0600 on POSIX — no plaintext window; user-profile ACLs on Windows). It is not logged, not echoed in full, and not included in tool responses. A `lt_…` API key is sent as `x-api-key`; any other secret is treated as a personal access token and sent as `Authorization: Bearer …`. Personal access tokens carry **full access of their user account** — use an API key with the lowest role for unattended agents (see [docs/api-key.md](docs/api-key.md)).
 - Generated harness configs contain no credentials: opencode configs use `{file:...}` pointers (setup persists the key in the 0600 keyring before writing the config — no plaintext fallback; environment-variable overrides remain available and are documented in the README).
 - Destructive tools require an explicit `confirm: true` and respect `LEANTIME_MCP_DESTRUCTIVE_POLICY` (`ask`/`deny`/`allow`).
 - Instance names are validated before being joined into filesystem paths; file writes are created private-by-design and the keyring directory chain is 0700.

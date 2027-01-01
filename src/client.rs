@@ -17,6 +17,11 @@ const PATCH_RPC_ROUTES: [&str; 2] = [
 /// because replaying them has no side effects. Default-deny: any method
 /// not listed here is treated as a mutation and is not retried on 5xx.
 const READ_METHODS: &[&str] = &[
+    "Clients.getAll",
+    "api.config.getSystemInfo",
+    "projects.getUsersAssignedToProject",
+    "Projects.getAll",
+    "users.getAssignableRoles",
     "comments.getComments",
     "projects.findProject",
     "projects.getProject",
@@ -159,6 +164,18 @@ pub struct LeantimeClient {
     /// the first patch probes the instance; `Some` from then on — the
     /// probe answer is unambiguous, so it is never re-asked.
     patch_route: Option<PatchRoute>,
+    /// SPEC-023 capability memo: company-wide capabilities observed as
+    /// refused (`-32001`) by this process. Project-scoped refusals are never
+    /// memoized (another project may succeed).
+    pub(crate) capability_denials: std::collections::HashSet<crate::compat::Cap>,
+    /// SPEC-023 diagnostic cache: Leantime version (one probe per process).
+    pub(crate) version_cache: Option<crate::compat::Version>,
+    /// Whether the version probe ran (its answer may be `None`).
+    pub(crate) version_checked: bool,
+    /// SPEC-023 diagnostic cache: the key's own role (one probe per process).
+    pub(crate) role_cache: Option<crate::compat::RoleInfo>,
+    /// Whether the role probe ran (its answer may be `None`).
+    pub(crate) role_checked: bool,
 }
 
 /// Which RPC method ticket patches go through on this instance —
@@ -311,6 +328,39 @@ pub enum ApiError {
     Unreachable,
 }
 
+/// Typed classification of a JSON-RPC refusal the connector knows how to
+/// react to (SPEC-023). Additive on top of [`ApiError::Rpc`] — existing call
+/// sites and tests keep matching `Rpc`; new capability code classifies via
+/// [`ApiError::refusal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// `-32001`: the API key's role (or its project scope) denies the action.
+    PermissionDenied,
+    /// `-32601`: method unknown or not exposed via the `@api` allowlist.
+    MethodUnavailable,
+}
+
+impl ApiError {
+    /// Typed refusal classification, when this error is a JSON-RPC refusal.
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            ApiError::Rpc { code: -32001, .. } => Some(Refusal::PermissionDenied),
+            ApiError::Rpc { code: -32601, .. } => Some(Refusal::MethodUnavailable),
+            _ => None,
+        }
+    }
+
+    /// True for `-32001` ("You are not allowed to perform this action").
+    pub fn is_permission_denied(&self) -> bool {
+        self.refusal() == Some(Refusal::PermissionDenied)
+    }
+
+    /// True for `-32601` (unknown method or `@api` gate refusal).
+    pub fn is_method_unavailable(&self) -> bool {
+        self.refusal() == Some(Refusal::MethodUnavailable)
+    }
+}
+
 /// Typed strict envelope of an addTicket response (SPEC-020). Serde rejects
 /// duplicate fields (a JSON `Value` would silently overwrite them), and the
 /// `present` deserializer keeps an explicit `null` distinct from an absent
@@ -411,6 +461,18 @@ enum RoundTrip {
     Fail(ApiError),
 }
 
+/// Apply the auth header for a stored secret (SPEC-023): a Leantime API key
+/// (`lt_…`) travels in `x-api-key`; a personal access token travels in
+/// `Authorization: Bearer …` (Leantime refuses each header for the other
+/// kind). Single choke point for every request path.
+fn apply_auth(req: reqwest::RequestBuilder, secret: &str) -> reqwest::RequestBuilder {
+    if secret.starts_with("lt_") {
+        req.header("x-api-key", secret)
+    } else {
+        req.bearer_auth(secret)
+    }
+}
+
 /// One HTTP attempt: send, classify, cap and parse the response.
 async fn rpc_roundtrip(
     http: &reqwest::Client,
@@ -418,13 +480,7 @@ async fn rpc_roundtrip(
     api_key: &str,
     body: &Value,
 ) -> RoundTrip {
-    let mut resp = match http
-        .post(url)
-        .header("x-api-key", api_key)
-        .json(body)
-        .send()
-        .await
-    {
+    let mut resp = match apply_auth(http.post(url).json(body), api_key).send().await {
         Ok(r) => r,
         Err(e) => return RoundTrip::Fail(ApiError::Network(e.to_string())),
     };
@@ -666,6 +722,11 @@ impl LeantimeClient {
             idempotency_dir: None,
             progress: None,
             patch_route: None,
+            capability_denials: std::collections::HashSet::new(),
+            version_cache: None,
+            version_checked: false,
+            role_cache: None,
+            role_checked: false,
         }
     }
 

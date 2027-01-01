@@ -74,15 +74,48 @@ DASH="$(curl -s -o /dev/null -w '%{http_code}' -m 15 -b "$JAR" "$URL/dashboard/h
 [ "$DASH" = "200" ] || die "login failed (dashboard: $DASH) — set LEANTIME_ADMIN_EMAIL/LEANTIME_ADMIN_PASSWORD"
 log "logged in as $ADMIN_EMAIL"
 
-# --- 4. Create a dedicated e2e API key
+# --- 4. Create a dedicated e2e API key (Owner — the historical contract:
+#        last stdout line = this key)
 log "creating e2e API key"
+TS="$(date +%Y%m%d-%H%M%S)"
 KEYPAGE="$(curl -s -m 30 -c "$JAR" -b "$JAR" -X POST "$URL/api/newApiKey" \
   --data-urlencode "save=1" \
-  --data-urlencode "firstname=e2e-$(date +%Y%m%d-%H%M%S)" \
+  --data-urlencode "firstname=e2e-${TS}" \
   --data-urlencode "role=50" \
   --data-urlencode "projects[]=0")"
 KEY="$(echo "$KEYPAGE" | grep -oE 'lt_[A-Za-z0-9_-]{20,}' | head -1 || true)"
 [ -n "$KEY" ] || die "could not extract the API key from the response"
-
 log "API key created"
+
+# --- 5. Restricted-role keys (SPEC-023): Editor (20) and Company Manager
+#        (30), scoped to the first visible project. Written to
+#        ${LEANTIME_KEY_DIR:-/tmp}/key-editor and key-manager — never printed
+#        (the stdout contract above stays one line). Loud skip when a role
+#        cannot be created on this instance.
+KEY_DIR="${LEANTIME_KEY_DIR:-/tmp}"
+PROJECT_ID="$(curl -s -m 20 "$URL/api/jsonrpc" \
+  -H "x-api-key: $KEY" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"leantime.rpc.projects.getAll"}' \
+  | grep -oE '"id":[0-9]+' | head -1 | cut -d: -f2 || true)"
+[ -n "$PROJECT_ID" ] || PROJECT_ID="1"
+create_role_key() {
+  local role="$1" label="$2" file="$3"
+  local page key
+  page="$(curl -s -m 30 -c "$JAR" -b "$JAR" -X POST "$URL/api/newApiKey" \
+    --data-urlencode "save=1" \
+    --data-urlencode "firstname=e2e-${label}-${TS}" \
+    --data-urlencode "role=${role}" \
+    --data-urlencode "projects[]=${PROJECT_ID}")"
+  key="$(echo "$page" | grep -oE 'lt_[A-Za-z0-9_-]{20,}' | head -1 || true)"
+  if [ -n "$key" ]; then
+    printf '%s' "$key" > "$file"
+    log "role key ${label} (role=${role}) created in ${file}"
+  else
+    warn "could not create role key ${label} (role=${role}) — role-scoped tests will skip"
+    rm -f "$file"
+  fi
+}
+create_role_key 20 editor "${KEY_DIR}/key-editor"
+create_role_key 30 manager "${KEY_DIR}/key-manager"
+
 echo "$KEY"

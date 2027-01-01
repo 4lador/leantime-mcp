@@ -80,12 +80,16 @@ pub(super) async fn create_ticket_result(
     values: Value,
     key: Option<&str>,
     tool: &'static str,
+    assignment_warning: Option<&str>,
 ) -> Value {
     match c.create_ticket(values).await {
         Ok(id) => {
             let mut result = json!({ "id": id });
             if let Some(w) = idempotency_note(c, key, tool, &result) {
                 result["idempotencyWarning"] = json!(w);
+            }
+            if let Some(w) = assignment_warning {
+                result["assignmentWarning"] = json!(w);
             }
             ok_result(&result)
         }
@@ -382,29 +386,14 @@ pub(super) fn is_absent(v: &Value) -> bool {
     }
 }
 
-/// Fetch the user list (cached 5 min) as simplified `(id, name)` pairs.
+/// Fetch the global user roster (cached 5 min) as simplified `(id, name)`
+/// pairs. `Err` keeps the typed [`crate::client::ApiError`] so callers can
+/// tell a permission refusal (`-32001`) apart from a transport failure.
 pub(super) async fn get_users_simplified(
     c: &mut LeantimeClient,
-) -> Result<Vec<(String, String)>, String> {
-    let users = c.get_users().await.map_err(|e| e.to_string())?;
-    Ok(users
-        .iter()
-        .map(|u| {
-            let id = u
-                .get("id")
-                .map(|v| match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            let name = format!(
-                "{} {}",
-                u.get("firstname").and_then(|v| v.as_str()).unwrap_or(""),
-                u.get("lastname").and_then(|v| v.as_str()).unwrap_or("")
-            );
-            (id, name.trim().to_string())
-        })
-        .collect())
+) -> Result<Vec<(String, String)>, crate::client::ApiError> {
+    let users = c.get_users().await?;
+    Ok(crate::compat::users_simplified(&users))
 }
 
 /// "1 (Ada Lovelace), 2 (Bob)" — used in error messages listing candidates.
@@ -416,24 +405,39 @@ pub(super) fn users_list(users: &[(String, String)]) -> String {
         .join(", ")
 }
 
-/// Assignment enforcement on create: `editorId` (validated) or explicit
-/// `unassigned: true`. Error messages match the TS edition (the confirm
-/// prompt normalizes its double-space template artifact — TS renders
-/// "delete this  ticket", we emit "delete this ticket").
-pub(super) fn check_assignment(args: &Value, users: &[(String, String)]) -> Result<(), String> {
-    let editor_id = args.get("editorId");
+/// Assignment enforcement on create (SPEC-023). `users` is `None` when the
+/// key cannot obtain a user list (non-admin role on Leantime ≥ 3.19 without
+/// a project-scoped fallback): a provided `editorId` is then accepted
+/// UNVERIFIED and a warning returned — validation degrades, it never blocks
+/// a write the key is otherwise allowed to make. Error messages match the TS
+/// edition (the confirm prompt normalizes its double-space template artifact
+/// — TS renders "delete this  ticket", we emit "delete this ticket").
+pub(super) fn check_assignment(
+    args: &Value,
+    users: Option<&[(String, String)]>,
+    degraded_warning: &str,
+) -> Result<Option<String>, String> {
+    let editor_id = args.get("editorId").filter(|v| !v.is_null());
     let unassigned = args
         .get("unassigned")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if editor_id.map(|v| v.is_null()).unwrap_or(true) && !unassigned {
+    if editor_id.is_none() && !unassigned {
+        let candidates = match users {
+            Some(users) => users_list(users),
+            None => {
+                "(list unavailable for this API key — use leantime_list_project_users)".to_string()
+            }
+        };
         return Err(format!(
             "Assignment required: {} Then pass either editorId or unassigned: true (ONLY if the user explicitly opted out of assignment). Available users: {}",
-            ASSIGNMENT_RULE,
-            users_list(users)
+            ASSIGNMENT_RULE, candidates
         ));
     }
     if let Some(id) = editor_id {
+        let Some(users) = users else {
+            return Ok(Some(degraded_warning.to_string()));
+        };
         let id_str = match id {
             Value::String(s) => s.clone(),
             other => other.to_string(),
@@ -446,11 +450,19 @@ pub(super) fn check_assignment(args: &Value, users: &[(String, String)]) -> Resu
             ));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-/// editorId validation on update — only when the assignment actually changes.
-pub(super) fn check_editor_id(editor_id: &Value, users: &[(String, String)]) -> Result<(), String> {
+/// editorId validation on update (SPEC-023) — only when the assignment
+/// actually changes. `users: None` → accepted unverified with a warning.
+pub(super) fn check_editor_id(
+    editor_id: &Value,
+    users: Option<&[(String, String)]>,
+    degraded_warning: &str,
+) -> Result<Option<String>, String> {
+    let Some(users) = users else {
+        return Ok(Some(degraded_warning.to_string()));
+    };
     let id_str = match editor_id {
         Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -462,7 +474,7 @@ pub(super) fn check_editor_id(editor_id: &Value, users: &[(String, String)]) -> 
             users_list(users)
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// LEANTIME_MCP_DESTRUCTIVE_POLICY: ask (default) | deny | allow.

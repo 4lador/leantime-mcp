@@ -433,12 +433,23 @@ async fn handle_key(sub: &clap::ArgMatches) {
             let key = config::read_key().unwrap_or_default();
             let url = config::read_url().unwrap_or_default();
             let mut c = client::LeantimeClient::new(&url, &key);
-            match c.call("users.getAll", json!({})).await {
-                Ok(r) => println!(
-                    "✓ {} — {} users",
+            // SPEC-023: health probe = getSystemInfo (version) with a
+            // Projects.getAll fallback — never the admin-only users roster.
+            match leantmcp::compat::health_probe(&mut c).await {
+                Ok(info) => println!(
+                    "✓ {} — {}",
                     url,
-                    r.as_array().map(|a| a.len()).unwrap_or(0)
+                    match info.version {
+                        Some(v) => format!("reachable, Leantime {}", v),
+                        None => "reachable".to_string(),
+                    }
                 ),
+                Err(e) if e.is_permission_denied() => {
+                    eprintln!(
+                        "! {} — key accepted, role insufficient for this check ({})",
+                        url, e
+                    );
+                }
                 Err(e) => {
                     eprintln!("✗ {}", e);
                     std::process::exit(1);
@@ -969,7 +980,9 @@ async fn handle_restore(args: &clap::ArgMatches) {
         return;
     }
 
-    // Preflight: check instance is reachable
+    // Preflight: check instance is reachable (SPEC-023: health probe —
+    // getSystemInfo with a Projects.getAll fallback, not the admin-only
+    // users roster).
     let env = match config::resolve_server_env() {
         Ok(e) => e,
         Err(msg) => {
@@ -978,7 +991,7 @@ async fn handle_restore(args: &clap::ArgMatches) {
         }
     };
     let mut c = client::LeantimeClient::new(&env.url, &env.api_key);
-    if let Err(e) = c.call("users.getAll", json!({})).await {
+    if let Err(e) = leantmcp::compat::health_probe(&mut c).await {
         eprintln!("✗ Instance unreachable: {}", e);
         std::process::exit(1);
     }

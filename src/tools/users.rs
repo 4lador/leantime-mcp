@@ -19,7 +19,11 @@ fn h_list_users(_a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
                     .collect();
                 ok_result(&json!(l))
             }
-            Err(e) => error_result(&e),
+            Err(e) if e.is_permission_denied() => error_result(&crate::compat::denied_message(
+                crate::compat::Cap::UsersGlobal,
+                &e,
+            )),
+            Err(e) => error_result(&e.to_string()),
         }
     })
 }
@@ -27,7 +31,7 @@ fn h_list_users(_a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
 pub(super) fn tools() -> Vec<Tool> {
     vec![tool(
         "leantime_list_users",
-        "List all users (id, name) — for assignment",
+        "List all users (id, name) — the company roster. Requires the Administrator role on Leantime ≥ 3.19; for assignment candidates of a ticket or milestone prefer leantime_list_project_users(projectId).",
         vec![],
         vec![],
         Box::new(h_list_users),

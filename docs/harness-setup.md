@@ -64,7 +64,11 @@ OS credential store. Same mechanism on every OS:
 Layout: a `default` file naming the active profile, and one
 `instances/<name>/` directory per instance holding `api-key` and
 `instance-url`. Harness configs never hold the secret itself — they hold a
-`{file:…}` pointer that the binary resolves at startup.
+`{file:…}` pointer that the binary resolves at startup. The stored secret
+can be a Leantime API key (`lt_…`, sent as `x-api-key`) or a personal
+access token (sent as `Authorization: Bearer …`) — `leantmcp doctor`
+reports which (`auth type`), and [api-key.md](api-key.md) explains the
+difference and the role to give an agent.
 
 Two equivalent ways in — both keyring-first, no secret ever lands in a
 harness config:

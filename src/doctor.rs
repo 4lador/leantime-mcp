@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::client::LeantimeClient;
 use crate::config;
@@ -248,7 +248,7 @@ pub fn local_checks() -> Vec<DoctorCheck> {
     // Instance URL. Env overrides win (same semantics as serve) —
     // `LEANTIME_URL`/`LEANTIME_API_KEY` target a different instance than the
     // keyring's active profile, e.g. in CI and e2e runs.
-    let (active_url, _) = effective_credentials();
+    let (active_url, active_key) = effective_credentials();
     match &active_url {
         Some(url) => {
             let via = if env_url.is_some() { " (env)" } else { "" };
@@ -261,33 +261,183 @@ pub fn local_checks() -> Vec<DoctorCheck> {
         None => results.push(("instance URL".into(), "warn".into(), "not found".into())),
     }
 
+    // Credential kind (SPEC-023): Leantime API keys are `lt_…` and travel in
+    // `x-api-key`; any other stored secret is a personal access token sent as
+    // `Authorization: Bearer`.
+    match &active_key {
+        Some(k) if k.starts_with("lt_") => results.push((
+            "auth type".into(),
+            "ok".into(),
+            "API key (x-api-key)".into(),
+        )),
+        Some(_) => results.push((
+            "auth type".into(),
+            "ok".into(),
+            "personal access token (Authorization: Bearer)".into(),
+        )),
+        None => results.push((
+            "auth type".into(),
+            "warn".into(),
+            "no credentials configured".into(),
+        )),
+    }
+
     // Global opencode config (real location + legacy warn)
     results.extend(opencode_config_checks());
 
     results
 }
 
+/// Classify a read-only capability probe result for the `doctor` report.
+fn probe_label(result: &Result<Value, crate::client::ApiError>, kind: &str) -> (String, bool) {
+    // Returns (label, unexpected): `unexpected` true only for transport /
+    // parse errors (not permission/method refusals — those are normal facts).
+    match result {
+        Ok(_) => (format!("{kind}: allowed"), false),
+        Err(e) if e.is_permission_denied() => {
+            (format!("{kind}: refused (role insufficient)"), false)
+        }
+        Err(e) if e.is_method_unavailable() => (format!("{kind}: unavailable"), false),
+        Err(e) => (format!("{kind}: unknown ({})", e), true),
+    }
+}
+
+/// Live (network) checks for `doctor` — key validity, Leantime version, key
+/// role and a small read-only capability report (SPEC-023). Kept out of
+/// `local_checks` so the local audit stays unit-testable offline. A
+/// permission refusal is a `warn` (valid key, insufficient role), never a
+/// `fail`.
+pub async fn live_checks(url: &str, key: &str) -> Vec<DoctorCheck> {
+    let mut results: Vec<DoctorCheck> = Vec::new();
+    let mut c = LeantimeClient::new(url, key);
+
+    let health = crate::compat::health_probe(&mut c).await;
+    match &health {
+        Ok(info) => results.push((
+            "key validation".into(),
+            "ok".into(),
+            match info.version {
+                Some(v) => format!("valid — Leantime {}", v),
+                None => "valid".into(),
+            },
+        )),
+        Err(e) if e.is_permission_denied() => results.push((
+            "key validation".into(),
+            "warn".into(),
+            format!("key accepted, role insufficient for this check ({})", e),
+        )),
+        Err(e) => results.push(("key validation".into(), "fail".into(), e.to_string())),
+    }
+
+    if let Ok(info) = &health {
+        results.push((
+            "leantime version".into(),
+            if info.version.is_some() { "ok" } else { "warn" }.into(),
+            match info.version {
+                Some(v) => v.to_string(),
+                None => {
+                    "unknown (api.config.getSystemInfo unavailable) — capability probing applies"
+                        .into()
+                }
+            },
+        ));
+
+        // Role: best-effort diagnostic, never routes anything.
+        match c.key_role().await {
+            Some(r) => results.push((
+                "key role".into(),
+                "ok".into(),
+                format!("{} (level {})", r.name, r.level),
+            )),
+            None => results.push((
+                "key role".into(),
+                "warn".into(),
+                "unknown — users.getAssignableRoles unavailable or refused".into(),
+            )),
+        }
+
+        // Small read-only capability report (SPEC-023).
+        let mut parts: Vec<String> = Vec::new();
+        let mut unexpected = false;
+        let r_users = c.call("users.getAll", json!({})).await;
+        let (label, unexp) = probe_label(&r_users, "users list");
+        parts.push(match &r_users {
+            Ok(_) => label,
+            Err(e) if e.is_permission_denied() => format!(
+                "{label} (Administrator required) — leantime_list_project_users still works"
+            ),
+            Err(_) => label,
+        });
+        unexpected |= unexp;
+
+        let r_clients = c.call("Clients.getAll", json!({})).await;
+        let (label, unexp) = probe_label(&r_clients, "clients list");
+        parts.push(match &r_clients {
+            Ok(_) => label,
+            Err(e) if e.is_permission_denied() || e.is_method_unavailable() => {
+                format!("{label} — derived from projects")
+            }
+            Err(_) => label,
+        });
+        unexpected |= unexp;
+
+        let r_projects = c.call("Projects.getAll", json!({})).await;
+        match &r_projects {
+            Ok(p) => {
+                let pid = p
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.get("id"))
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    });
+                match pid.as_deref() {
+                    None => parts.push("project users: unknown (no visible project)".into()),
+                    Some(pid) => {
+                        let r = c
+                            .call(
+                                "projects.getUsersAssignedToProject",
+                                json!({"projectId": pid}),
+                            )
+                            .await;
+                        let (label, unexp) = probe_label(&r, "project users");
+                        parts.push(match &r {
+                            Err(e) if e.is_permission_denied() => {
+                                format!("{label} (project not accessible by this key)")
+                            }
+                            _ => label,
+                        });
+                        unexpected |= unexp;
+                    }
+                }
+            }
+            Err(e) => {
+                unexpected = true;
+                parts.push(format!("projects: unknown ({})", e));
+            }
+        }
+
+        results.push((
+            "key capabilities".into(),
+            if unexpected { "warn" } else { "ok" }.into(),
+            parts.join(" · "),
+        ));
+    }
+
+    results
+}
+
 /// Run the `leantmcp doctor` health check: keyring files, permissions,
-/// harness configs and live key validation.
+/// harness configs and live validation.
 pub async fn run_doctor() {
     let mut results = local_checks();
 
-    // Live key validation (network) — kept out of local_checks so the local
-    // audit stays unit-testable without a server.
+    // Live checks (network) — kept out of local_checks so the local audit
+    // stays unit-testable without a server.
     let (active_url, active_key) = effective_credentials();
     if let (Some(url), Some(key)) = (&active_url, &active_key) {
-        let mut c = LeantimeClient::new(url, key);
-        match c.call("users.getAll", json!({})).await {
-            Ok(r) => {
-                let count = r.as_array().map(|a| a.len()).unwrap_or(0);
-                results.push((
-                    "key validation".into(),
-                    "ok".into(),
-                    format!("valid — {} users", count),
-                ));
-            }
-            Err(e) => results.push(("key validation".into(), "fail".into(), e.to_string())),
-        }
+        results.extend(live_checks(url, key).await);
     }
 
     // Print

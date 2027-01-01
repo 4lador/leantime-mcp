@@ -53,6 +53,10 @@ fn h_create_project(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Valu
                 let id = r.as_array().and_then(|x| x.first()).cloned().unwrap_or(r);
                 ok_result(&json!({ "id": id }))
             }
+            Err(e) if e.is_permission_denied() => error_result(&crate::compat::denied_message(
+                crate::compat::Cap::ProjectCreate,
+                &e,
+            )),
             Err(e) => error_result(&e.to_string()),
         }
     })
@@ -83,6 +87,10 @@ fn h_update_project(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Valu
             .await
         {
             Ok(r) => ok_result(&json!({ "ok": mutation_ok(&r), "id": id })),
+            Err(e) if e.is_permission_denied() => error_result(&crate::compat::denied_message(
+                crate::compat::Cap::ProjectEdit,
+                &e,
+            )),
             Err(e) => error_result(&e.to_string()),
         }
     })
@@ -143,6 +151,30 @@ fn h_list_project_users(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = 
     })
 }
 
+/// Derive the client list from project rows (SPEC-023): `Projects.getAll`
+/// rows carry `clientId` / `clientName`, so non-admin keys (which Leantime
+/// ≥ 3.19 refuses on the admin-only `Clients.getAll`) still get the
+/// `clientId` needed by `leantime_create_project`. Stable order, deduplicated.
+fn derive_clients_from_projects(projects: &Value) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(arr) = projects.as_array() {
+        for p in arr {
+            let id = match p.get("clientId") {
+                Some(Value::String(s)) if !s.is_empty() && s != "0" => s.clone(),
+                Some(Value::Number(n)) if n.as_i64().unwrap_or(0) != 0 => n.to_string(),
+                _ => continue,
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let name = p.get("clientName").cloned().unwrap_or(Value::Null);
+            out.push(json!({"id": id, "name": name}));
+        }
+    }
+    out
+}
+
 fn h_list_clients(_a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> + Send>> {
     Box::pin(async move {
         let mut c = cl.lock().await;
@@ -153,6 +185,18 @@ fn h_list_clients(_a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
                     "name": cl.get("name").cloned().unwrap_or(Value::Null),
                 })).collect()).unwrap_or_default();
                 ok_result(&json!(simplified))
+            }
+            // SPEC-023 fallback: the direct client list is an Administrator
+            // page permission on Leantime ≥ 3.19; visible projects still
+            // carry the client reference.
+            Err(e) if e.is_permission_denied() || e.is_method_unavailable() => {
+                match c.call("Projects.getAll", json!({})).await {
+                    Ok(p) => ok_result(&json!(derive_clients_from_projects(&p))),
+                    Err(e2) => error_result(&crate::compat::denied_message(
+                        crate::compat::Cap::ClientsList,
+                        &e2,
+                    )),
+                }
             }
             Err(e) => error_result(&e.to_string()),
         }

@@ -21,6 +21,8 @@
 pub mod backup;
 /// JSON-RPC client for the Leantime API (rate-limit aware, cached lookups).
 pub mod client;
+/// SPEC-023 — capability handling across Leantime roles and versions.
+pub mod compat;
 /// Multi-instance keyring and credential resolution.
 pub mod config;
 /// Health check for the keyring, configs and live key.

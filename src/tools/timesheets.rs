@@ -195,6 +195,10 @@ fn h_list_timesheets(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Val
         }
         match c.call("timesheets.getAll", p).await {
             Ok(r) => ok_result(&json!(r.as_array().cloned().unwrap_or_default())),
+            Err(e) if e.is_permission_denied() => error_result(&crate::compat::denied_message(
+                crate::compat::Cap::AllTimesheets,
+                &e,
+            )),
             Err(e) => error_result(&e.to_string()),
         }
     })

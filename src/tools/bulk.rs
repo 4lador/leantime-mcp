@@ -132,9 +132,24 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
         if let Err(e) = check_batch_len(tickets.len()) {
             return error_result(&e);
         }
-        let users = match get_users_simplified(&mut c).await {
-            Ok(u) => u,
-            Err(e) => return error_result(&e),
+        // SPEC-023: the users list is only needed to validate editorIds, and
+        // only items carrying one — `unassigned:true` batches skip every
+        // users call (the Leantime ≥ 3.19 non-admin path).
+        let needs_users = tickets
+            .iter()
+            .any(|t| t.get("editorId").map(|v| !v.is_null()).unwrap_or(false));
+        let mut assignment_warning: Option<String> = None;
+        let users: Option<Vec<(String, String)>> = if needs_users {
+            let vu = match c.validation_users(Some(pid)).await {
+                Ok(v) => v,
+                Err(e) => return error_result(&e.to_string()),
+            };
+            if vu.users.is_none() {
+                assignment_warning = vu.warning.clone();
+            }
+            vu.users
+        } else {
+            None
         };
 
         // ---- Phase 1: Upfront validation (zero API writes) ----
@@ -153,7 +168,7 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
                     idx, headline
                 ));
             }
-            if let Some(eid) = t.get("editorId") {
+            if let (Some(eid), Some(users)) = (t.get("editorId"), users.as_deref()) {
                 let eid_str = match eid {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
@@ -163,7 +178,7 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
                         "Item {}: editorId \"{}\" does not exist. Available: {}",
                         idx,
                         eid_str,
-                        users_list(&users)
+                        users_list(users)
                     ));
                 }
             }
@@ -207,9 +222,11 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
             ];
             // Early timeout warning (#632): a batch estimated to outlast a
             // typical MCP client timeout is flagged BEFORE any write.
-            let warnings: Vec<String> = batch_timeout_warning(tickets.len(), c.rate_limit())
-                .into_iter()
-                .collect();
+            let mut warnings: Vec<String> = Vec::new();
+            if let Some(w) = &assignment_warning {
+                warnings.push(w.clone());
+            }
+            warnings.extend(batch_timeout_warning(tickets.len(), c.rate_limit()));
             return ok_result(&json!({
                 "dryRun": true,
                 "valid": true,
@@ -252,8 +269,15 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
         let mut summary = bulk_summary(results);
         // Same warning on the execution envelope: even when the client
         // times out, the final (or replayed) result explains what happened.
+        let mut warnings: Vec<Value> = Vec::new();
+        if let Some(w) = &assignment_warning {
+            warnings.push(json!(w));
+        }
         if let Some(w) = batch_timeout_warning(tickets.len(), c.rate_limit()) {
-            summary["warnings"] = json!(vec![w]);
+            warnings.push(json!(w));
+        }
+        if !warnings.is_empty() {
+            summary["warnings"] = json!(warnings);
         }
         if let Some(w) = idempotency_note(&c, idem_key, "leantime_bulk_create_tickets", &summary) {
             let mut warned = summary;
@@ -308,42 +332,52 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
         if let Err(e) = check_batch_len(updates.len()) {
             return error_result(&e);
         }
-        // Upfront: validate any editorId changes
+        // Upfront: validate any editorId changes. SPEC-023: when the key
+        // cannot list users (non-admin on Leantime ≥ 3.19), the check falls
+        // back to the project's users; if that is unavailable too, the update
+        // proceeds with a warning instead of blocking.
         let editor_ids: Vec<&Value> = updates
             .iter()
             .filter_map(|u| u.get("editorId"))
             .filter(|v| !v.is_null())
             .collect();
+        let mut assignment_warning: Option<String> = None;
         if !editor_ids.is_empty() {
-            let users = match get_users_simplified(&mut c).await {
-                Ok(u) => u,
-                Err(e) => return error_result(&e),
+            let project_hint = a.get("projectId").and_then(|v| v.as_str());
+            let vu = match c.validation_users(project_hint).await {
+                Ok(v) => v,
+                Err(e) => return error_result(&e.to_string()),
             };
-            for id in &editor_ids {
-                let id_str = match id {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                if !users.iter().any(|(uid, _)| *uid == id_str) {
-                    // Message byte-parity with the TS edition (bulk.ts).
-                    if wants_dry_run(&a) {
-                        return dry_run_result(
-                            false,
-                            vec![format!(
+            match vu.users.as_deref() {
+                Some(users) => {
+                    for id in &editor_ids {
+                        let id_str = match id {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        if !users.iter().any(|(uid, _)| *uid == id_str) {
+                            // Message byte-parity with the TS edition (bulk.ts).
+                            if wants_dry_run(&a) {
+                                return dry_run_result(
+                                    false,
+                                    vec![format!(
+                                        "editorId \"{}\" does not exist — NOTHING was updated. Available: {}",
+                                        id_str,
+                                        users_list(users)
+                                    )],
+                                    vec![],
+                                    vec![],
+                                );
+                            }
+                            return error_result(&format!(
                                 "editorId \"{}\" does not exist — NOTHING was updated. Available: {}",
                                 id_str,
-                                users_list(&users)
-                            )],
-                            vec![],
-                            vec![],
-                        );
+                                users_list(users)
+                            ));
+                        }
                     }
-                    return error_result(&format!(
-                        "editorId \"{}\" does not exist — NOTHING was updated. Available: {}",
-                        id_str,
-                        users_list(&users)
-                    ));
                 }
+                None => assignment_warning = vu.warning.clone(),
             }
         }
 
@@ -373,9 +407,11 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
                     .unwrap_or_default();
                 items.push(json!({ "index": i + 1, "id": tid, "valid": true, "fields": fields }));
             }
-            let warnings: Vec<String> = batch_timeout_warning(updates.len(), c.rate_limit())
-                .into_iter()
-                .collect();
+            let mut warnings: Vec<String> = Vec::new();
+            if let Some(w) = &assignment_warning {
+                warnings.push(w.clone());
+            }
+            warnings.extend(batch_timeout_warning(updates.len(), c.rate_limit()));
             return ok_result(&json!({
                 "dryRun": true,
                 "valid": all_valid,
@@ -417,6 +453,9 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
         }
         let mut summary = bulk_summary(results);
         let mut warnings = Vec::new();
+        if let Some(w) = &assignment_warning {
+            warnings.push(json!(w));
+        }
         if let Some(w) = batch_timeout_warning(updates.len(), c.rate_limit()) {
             warnings.push(json!(w));
         }

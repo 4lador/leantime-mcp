@@ -51,15 +51,30 @@ fn h_create_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
             Err(e) => return error_result(&e),
         }
 
-        let users = match get_users_simplified(&mut c).await {
-            Ok(u) => u,
-            Err(e) => return error_result(&e),
-        };
-        if let Err(e) = check_assignment(&a, &users) {
-            if wants_dry_run(&a) {
-                return dry_run_result(false, vec![e], vec![], vec![]);
+        // SPEC-023: users only when the assignment flow needs them (see
+        // h_create_ticket); `unassigned:true` skips every users call.
+        let has_editor = a.get("editorId").map(|v| !v.is_null()).unwrap_or(false);
+        let unassigned = a
+            .get("unassigned")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut assignment_warning: Option<String> = None;
+        if has_editor || !unassigned {
+            let pid = a.get("projectId").and_then(|v| v.as_str());
+            let vu = match c.validation_users(pid).await {
+                Ok(v) => v,
+                Err(e) => return error_result(&e.to_string()),
+            };
+            let warn = vu.warning.clone().unwrap_or_default();
+            match check_assignment(&a, vu.users.as_deref(), &warn) {
+                Ok(w) => assignment_warning = w,
+                Err(e) => {
+                    if wants_dry_run(&a) {
+                        return dry_run_result(false, vec![e], vec![], vec![]);
+                    }
+                    return error_result(&e);
+                }
             }
-            return error_result(&e);
         }
 
         // Milestones are zp_tickets rows: addTicket with type "milestone" gives the
@@ -87,12 +102,20 @@ fn h_create_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
                         .collect()
                 })
                 .unwrap_or_default();
-            return dry_run_result(true, vec![], changes, vec![]);
+            let warnings: Vec<String> = assignment_warning.into_iter().collect();
+            return dry_run_result(true, vec![], changes, warnings);
         }
 
         // SPEC-020: hardened create path — strict envelope, dedicated HTTP
         // client, uncertainty journaled under the key.
-        create_ticket_result(&mut c, v, idem_key, "leantime_create_milestone").await
+        create_ticket_result(
+            &mut c,
+            v,
+            idem_key,
+            "leantime_create_milestone",
+            assignment_warning.as_deref(),
+        )
+        .await
     })
 }
 
@@ -100,15 +123,16 @@ fn h_update_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
     Box::pin(async move {
         let mut c = cl.lock().await;
         let mid = a.get("milestoneId").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(editor_id) = a.get("editorId") {
-            if !editor_id.is_null() {
-                let users = match get_users_simplified(&mut c).await {
-                    Ok(u) => u,
-                    Err(e) => return error_result(&e),
-                };
-                if let Err(e) = check_editor_id(editor_id, &users) {
-                    return error_result(&e);
-                }
+        let mut assignment_warning: Option<String> = None;
+        if let Some(editor_id) = a.get("editorId").filter(|v| !v.is_null()) {
+            let vu = match c.validation_users_for_ticket(mid, None).await {
+                Ok(v) => v,
+                Err(e) => return error_result(&e.to_string()),
+            };
+            let warn = vu.warning.clone().unwrap_or_default();
+            match check_editor_id(editor_id, vu.users.as_deref(), &warn) {
+                Ok(w) => assignment_warning = w,
+                Err(e) => return error_result(&e),
             }
         }
         let mut ch = json!({});
@@ -172,9 +196,12 @@ fn h_update_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
                 ("dateToFinish", "dateToFinish"),
                 ("dependentMilestone", "milestoneid"),
             ];
-            let (mut changes, warnings) = dry_run_changes(&a, &ms, field_map, Some(&sm));
+            let (mut changes, mut warnings) = dry_run_changes(&a, &ms, field_map, Some(&sm));
             if let Some(d) = a.get("description").and_then(|x| x.as_str()) {
                 changes.push(json!({"field": "description", "to": d}));
+            }
+            if let Some(w) = &assignment_warning {
+                warnings.push(w.clone());
             }
             return dry_run_result(true, vec![], changes, warnings);
         }
@@ -203,17 +230,23 @@ fn h_update_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
         // quickUpdateMilestone reads projectId from the session (unset for API
         // keys) — use the safe generic ticket patch instead.
         match c.patch_ticket_compat(mid, ch).await {
-            Ok((r, api_method)) => ok_result(&json!({
-                "ok": mutation_ok(&r),
-                "id": mid,
-                "apiMethod": api_method,
-                "changed": changed,
-                "unchanged": unchanged,
-                "warnings": unchanged.iter().map(|u| json!({
-                    "field": u["field"],
-                    "reason": "already had target value",
-                })).collect::<Vec<_>>(),
-            })),
+            Ok((r, api_method)) => {
+                let mut envelope = json!({
+                    "ok": mutation_ok(&r),
+                    "id": mid,
+                    "apiMethod": api_method,
+                    "changed": changed,
+                    "unchanged": unchanged,
+                    "warnings": unchanged.iter().map(|u| json!({
+                        "field": u["field"],
+                        "reason": "already had target value",
+                    })).collect::<Vec<_>>(),
+                });
+                if let Some(w) = &assignment_warning {
+                    envelope["assignmentWarning"] = json!(w);
+                }
+                ok_result(&envelope)
+            }
             Err(e) => error_result(&e.to_string()),
         }
     })
@@ -338,11 +371,11 @@ pub(super) fn tools() -> Vec<Tool> {
             vec![rs("projectId", "The project ID")], vec!["projectId"], Box::new(h_list_milestones)),
         tool("leantime_get_milestone", "Get details of a specific milestone",
             vec![rs("projectId", "The project ID"), rs("milestoneId", "The milestone ID")], vec!["projectId", "milestoneId"], Box::new(h_get_milestone)),
-        tool_with_annotations("leantime_create_milestone", format!("Create a milestone in a project. The description is {}. {} Pass the chosen editorId (get candidates with leantime_list_users), or pass unassigned: true ONLY if the user explicitly said to leave it unassigned. Call directly when the user explicitly provided every value. Prefer dryRun: true first when you chose or inferred any value (type, priority, dates…) — show the proposed fields and ask for confirmation before executing.", md, assignment),
+        tool_with_annotations("leantime_create_milestone", format!("Create a milestone in a project. The description is {}. {} Pass the chosen editorId (get candidates with leantime_list_project_users(projectId)), or pass unassigned: true ONLY if the user explicitly said to leave it unassigned. Call directly when the user explicitly provided every value. Prefer dryRun: true first when you chose or inferred any value (type, priority, dates…) — show the proposed fields and ask for confirmation before executing.", md, assignment),
             vec![rs("projectId", "The project ID"), rs("headline", "Milestone title"), os("description", format!("Milestone description in {}", md)), os("editorId", "Assigned user ID (required unless unassigned: true)"), ob("unassigned", "Set to true ONLY when the user explicitly requested an unassigned milestone"), os("dateToFinish", "Due date (YYYY-MM-DD)"), os("dependentMilestone", "Parent milestone ID"), ob("dryRun", DRY_RUN_DESC), os("idempotencyKey", TICKET_CREATION_IDEMPOTENCY_HINT)],
             vec!["projectId", "headline"], Box::new(h_create_milestone), ToolAnnotations::write()),
         tool_with_annotations("leantime_update_milestone", format!("Update an existing milestone. Only the provided fields are changed (Leantime's patch API — only the provided fields change). The description is {}. Call directly when every value was explicitly given or resolves unambiguously. Prefer dryRun: true first when you interpreted the request or chose values yourself — show the from → to diff and ask for confirmation before executing.", md),
-            vec![rs("milestoneId", "The milestone ID"), os("headline", "New milestone title"), os("description", format!("New description in {}", md)), os("editorId", "New assigned user ID (validates against leantime_list_users)"), on("status", "New status ID"), os("dateToFinish", "New due date (YYYY-MM-DD)"), os("dependentMilestone", "New parent milestone ID"), ob("dryRun", DRY_RUN_DESC)],
+            vec![rs("milestoneId", "The milestone ID"), os("headline", "New milestone title"), os("description", format!("New description in {}", md)), os("editorId", "New assigned user ID (validates against the project's users (leantime_list_project_users))"), on("status", "New status ID"), os("dateToFinish", "New due date (YYYY-MM-DD)"), os("dependentMilestone", "New parent milestone ID"), ob("dryRun", DRY_RUN_DESC)],
             vec!["milestoneId"], Box::new(h_update_milestone), ToolAnnotations::write()),
         tool("leantime_get_milestone_progress", "Get the completion percentage of a milestone (weighted by effort and priority of its tickets, mirroring Leantime's own formula)",
             vec![rs("milestoneId", "The milestone ID")], vec!["milestoneId"], Box::new(h_get_milestone_progress)),

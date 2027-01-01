@@ -115,9 +115,10 @@ pub async fn key_rotate(
         }
     }
 
-    // Live-verify before replacing anything.
+    // Live-verify before replacing anything (SPEC-023: health probe, not
+    // the admin-only users roster).
     let mut tc = LeantimeClient::new(url, &new_key);
-    tc.call("users.getAll", json!({}))
+    crate::compat::health_probe(&mut tc)
         .await
         .map_err(|e| format!("Verification failed ({}) — previous key untouched.", e))?;
 

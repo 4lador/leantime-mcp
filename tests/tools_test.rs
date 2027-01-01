@@ -288,8 +288,8 @@ async fn get_current_sprint_falls_back_to_upcoming() {
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(json!([
             {"id": "1", "name": "past", "startDate": "2020-01-01", "endDate": "2020-02-01"},
-            {"id": "9", "name": "far", "startDate": "2035-06-01", "endDate": "2035-07-01"},
-            {"id": "5", "name": "soon", "startDate": "2027-01-01", "endDate": "2027-02-01"},
+            {"id": "9", "name": "far", "startDate": "2099-06-01", "endDate": "2099-07-01"},
+            {"id": "5", "name": "soon", "startDate": "2099-01-01", "endDate": "2099-02-01"},
         ])))
         .create_async()
         .await;
@@ -484,6 +484,9 @@ async fn bulk_create_all_or_nothing_validation() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -516,6 +519,9 @@ async fn bulk_update_validates_editor_ids_upfront() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -803,6 +809,9 @@ async fn create_ticket_normalizes_array_id_and_keeps_string_project_id() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -847,6 +856,9 @@ async fn create_ticket_accepts_bare_id_shape_modern_leantime() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -883,6 +895,9 @@ async fn create_ticket_accepts_bare_string_id_shape() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -922,6 +937,9 @@ async fn create_ticket_body_without_id_is_an_error() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -964,6 +982,9 @@ async fn create_milestone_accepts_bare_id_shape_modern_leantime() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -1298,6 +1319,9 @@ async fn create_ticket_maps_renamed_fields() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -1341,6 +1365,9 @@ async fn bulk_create_happy_path_markdown_and_subtask_link() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -1396,6 +1423,9 @@ async fn bulk_create_accepts_bare_id_response_shape() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -1434,6 +1464,9 @@ async fn bulk_create_accepts_string_id_response_shapes() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -1485,6 +1518,9 @@ async fn bulk_create_soft_error_surfaces_msg() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -1533,6 +1569,9 @@ async fn bulk_create_partial_failure_summary() {
     let mut server = Server::new_async().await;
     let _users = server
         .mock("POST", "/api/jsonrpc")
+        .match_body(mockito::Matcher::PartialJsonString(
+            json!({"method": "leantime.rpc.users.getAll"}).to_string(),
+        ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(
@@ -1967,8 +2006,8 @@ async fn project_context_upcoming_sprint_shape() {
         &mut server,
         json!([
             {"id": "1", "name": "past", "startDate": "2020-01-01", "endDate": "2020-02-01"},
-            {"id": "9", "name": "far", "startDate": "2035-06-01", "endDate": "2035-07-01"},
-            {"id": "5", "name": "soon", "startDate": "2027-01-01", "endDate": "2027-02-01"}
+            {"id": "9", "name": "far", "startDate": "2099-06-01", "endDate": "2099-07-01"},
+            {"id": "5", "name": "soon", "startDate": "2099-01-01", "endDate": "2099-02-01"}
         ]),
         json!([]),
     )
@@ -4272,6 +4311,7 @@ async fn users_all_mock(server: &mut Server) -> mockito::Mock {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.users.getAll"}).to_string(),
         ))
+        .expect(0) // SPEC-023: unassigned bulk never asks for the user roster
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(json!([])))

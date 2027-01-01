@@ -267,3 +267,25 @@ fn doctor_cli_reports_real_opencode_path() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doctor_reports_auth_type_api_key_vs_personal_token() {
+    let dir = scratch("auth-type");
+    let _guard = set_home(&dir);
+    config::write_url("https://auth.example").unwrap();
+    config::write_key("lt_doctor_key").unwrap();
+
+    let checks = doctor::local_checks();
+    let (_, status, detail) = row(&checks, "auth type");
+    assert_eq!(status, "ok", "{detail}");
+    assert!(detail.contains("API key"), "{detail}");
+
+    // SPEC-023: any non-`lt_` secret is a personal access token → Bearer.
+    config::write_key("tok_personal_1234567890").unwrap();
+    let checks = doctor::local_checks();
+    let (_, status, detail) = row(&checks, "auth type");
+    assert_eq!(status, "ok", "{detail}");
+    assert!(detail.contains("Bearer"), "{detail}");
+    assert!(!detail.contains("tok_"), "secret must never leak: {detail}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

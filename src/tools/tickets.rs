@@ -209,15 +209,32 @@ fn h_create_ticket(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
             Err(e) => return error_result(&e),
         }
 
-        let users = match get_users_simplified(&mut c).await {
-            Ok(u) => u,
-            Err(e) => return error_result(&e),
-        };
-        if let Err(e) = check_assignment(&a, &users) {
-            if wants_dry_run(&a) {
-                return dry_run_result(false, vec![e], vec![], vec![]);
+        // SPEC-023: ask for the candidate list only when the assignment flow
+        // needs it. `unassigned:true` without an editorId skips every users
+        // call (the Leantime ≥ 3.19 non-admin killer: users.getAll used to be
+        // unconditional, even on dry runs).
+        let has_editor = a.get("editorId").map(|v| !v.is_null()).unwrap_or(false);
+        let unassigned = a
+            .get("unassigned")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut assignment_warning: Option<String> = None;
+        if has_editor || !unassigned {
+            let pid = a.get("projectId").and_then(|v| v.as_str());
+            let vu = match c.validation_users(pid).await {
+                Ok(v) => v,
+                Err(e) => return error_result(&e.to_string()),
+            };
+            let warn = vu.warning.clone().unwrap_or_default();
+            match check_assignment(&a, vu.users.as_deref(), &warn) {
+                Ok(w) => assignment_warning = w,
+                Err(e) => {
+                    if wants_dry_run(&a) {
+                        return dry_run_result(false, vec![e], vec![], vec![]);
+                    }
+                    return error_result(&e);
+                }
             }
-            return error_result(&e);
         }
 
         let mut v = json!({ "headline": a.get("headline"), "projectId": a.get("projectId") });
@@ -255,12 +272,20 @@ fn h_create_ticket(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
                         .collect()
                 })
                 .unwrap_or_default();
-            return dry_run_result(true, vec![], changes, vec![]);
+            let warnings: Vec<String> = assignment_warning.into_iter().collect();
+            return dry_run_result(true, vec![], changes, warnings);
         }
 
         // SPEC-020: hardened create path — strict envelope, dedicated HTTP
         // client, uncertainty journaled under the key.
-        create_ticket_result(&mut c, v, idem_key, "leantime_create_ticket").await
+        create_ticket_result(
+            &mut c,
+            v,
+            idem_key,
+            "leantime_create_ticket",
+            assignment_warning.as_deref(),
+        )
+        .await
     })
 }
 
@@ -268,15 +293,16 @@ fn h_update_ticket(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
     Box::pin(async move {
         let mut c = cl.lock().await;
         let tid = a.get("ticketId").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(editor_id) = a.get("editorId") {
-            if !editor_id.is_null() {
-                let users = match get_users_simplified(&mut c).await {
-                    Ok(u) => u,
-                    Err(e) => return error_result(&e),
-                };
-                if let Err(e) = check_editor_id(editor_id, &users) {
-                    return error_result(&e);
-                }
+        let mut assignment_warning: Option<String> = None;
+        if let Some(editor_id) = a.get("editorId").filter(|v| !v.is_null()) {
+            let vu = match c.validation_users_for_ticket(tid, None).await {
+                Ok(v) => v,
+                Err(e) => return error_result(&e.to_string()),
+            };
+            let warn = vu.warning.clone().unwrap_or_default();
+            match check_editor_id(editor_id, vu.users.as_deref(), &warn) {
+                Ok(w) => assignment_warning = w,
+                Err(e) => return error_result(&e),
             }
         }
         let mut ch = json!({});
@@ -356,9 +382,12 @@ fn h_update_ticket(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
                 ("milestoneId", "milestoneid"),
                 ("sprintId", "sprint"),
             ];
-            let (mut changes, warnings) = dry_run_changes(&a, &ticket, field_map, Some(&sm));
+            let (mut changes, mut warnings) = dry_run_changes(&a, &ticket, field_map, Some(&sm));
             if let Some(d) = a.get("description").and_then(|x| x.as_str()) {
                 changes.push(json!({"field": "description", "to": d}));
+            }
+            if let Some(w) = &assignment_warning {
+                warnings.push(w.clone());
             }
             return dry_run_result(true, vec![], changes, warnings);
         }
@@ -393,17 +422,23 @@ fn h_update_ticket(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
         ];
         let (changed, unchanged) = execute_diff(&a, &ticket, field_map, Some(&sm));
         match c.patch_ticket_compat(tid, ch).await {
-            Ok((r, api_method)) => ok_result(&json!({
-                "ok": mutation_ok(&r),
-                "id": tid,
-                "apiMethod": api_method,
-                "changed": changed,
-                "unchanged": unchanged,
-                "warnings": unchanged.iter().map(|u| json!({
-                    "field": u["field"],
-                    "reason": "already had target value",
-                })).collect::<Vec<_>>(),
-            })),
+            Ok((r, api_method)) => {
+                let mut envelope = json!({
+                    "ok": mutation_ok(&r),
+                    "id": tid,
+                    "apiMethod": api_method,
+                    "changed": changed,
+                    "unchanged": unchanged,
+                    "warnings": unchanged.iter().map(|u| json!({
+                        "field": u["field"],
+                        "reason": "already had target value",
+                    })).collect::<Vec<_>>(),
+                });
+                if let Some(w) = &assignment_warning {
+                    envelope["assignmentWarning"] = json!(w);
+                }
+                ok_result(&envelope)
+            }
             Err(e) => error_result(&e.to_string()),
         }
     })
@@ -509,11 +544,11 @@ pub(super) fn tools() -> Vec<Tool> {
             vec![rs("projectId", "The project ID"), rs("ticketId", "The ticket ID")], vec!["projectId", "ticketId"], Box::new(h_get_ticket)),
         tool("leantime_get_ticket_url", "Get the browser URL of a ticket (…/#/tickets/showTicket/{id}) — verifies the ticket exists and returns its headline and projectId. Use it to link artifacts (sessions, pull requests, docs) to the ticket. The URL uses the instance URL configured for this server; if the instance is reachable at a different public address, adapt the host accordingly.",
             vec![rs("ticketId", "The ticket ID")], vec!["ticketId"], Box::new(h_get_ticket_url)),
-        tool_with_annotations("leantime_create_ticket", format!("Create a new ticket/task in a project. The description is {}. {} Pass the chosen editorId (get candidates with leantime_list_users), or pass unassigned: true ONLY if the user explicitly said to leave it unassigned. Call directly when the user explicitly provided every value. Prefer dryRun: true first when you chose or inferred any value (type, priority, dates…) — show the proposed fields and ask for confirmation before executing.", md, assignment),
+        tool_with_annotations("leantime_create_ticket", format!("Create a new ticket/task in a project. The description is {}. {} Pass the chosen editorId (get candidates with leantime_list_project_users(projectId)), or pass unassigned: true ONLY if the user explicitly said to leave it unassigned. Call directly when the user explicitly provided every value. Prefer dryRun: true first when you chose or inferred any value (type, priority, dates…) — show the proposed fields and ask for confirmation before executing.", md, assignment),
             vec![rs("projectId", "The project ID"), rs("headline", "Ticket title/headline"), os("description", format!("Ticket description in {}", md)), os("type", "Ticket type (task, story, bug, etc.)"), on("priority", "Priority (1-5)"), on("status", "Status ID"), os("milestoneId", "Milestone ID to assign to"), os("sprintId", "Sprint ID to assign to"), os("editorId", "Assigned user ID (required unless unassigned: true)"), ob("unassigned", "Set to true ONLY when the user explicitly requested an unassigned ticket"), os("tags", "Comma-separated tags"), os("storypoints", "Story points"), os("dateToFinish", "Due date (YYYY-MM-DD)"), os("dependingTicketId", "Parent ticket ID (for subtasks)"), on("planHours", "Planned hours estimate"), ob("dryRun", DRY_RUN_DESC), os("idempotencyKey", TICKET_CREATION_IDEMPOTENCY_HINT)],
             vec!["projectId", "headline"], Box::new(h_create_ticket), ToolAnnotations::write()),
-        tool_with_annotations("leantime_update_ticket", format!("Update an existing ticket/task. Only the provided fields are changed (Leantime's patch API — only the provided fields change). The description is {} and replaces the previous description entirely. Only set editorId when you intend to change the assignment (validate user IDs with leantime_list_users). Call directly when every value was explicitly given or resolves unambiguously. Prefer dryRun: true first when you interpreted the request or chose values yourself — show the from → to diff and ask for confirmation before executing.", md),
-            vec![rs("ticketId", "The ticket ID"), os("headline", "New ticket title"), os("description", format!("New description in {}", md)), os("type", "New ticket type"), on("status", "New status ID"), on("priority", "New priority (1-5)"), os("milestoneId", "New milestone ID"), os("sprintId", "New sprint ID"), os("editorId", "New assigned user ID (validates against leantime_list_users)"), os("tags", "New comma-separated tags"), os("storypoints", "New story points"), os("dateToFinish", "New due date (YYYY-MM-DD)"), os("dependingTicketId", "Parent ticket ID (for subtasks)"), on("planHours", "Planned hours estimate"), ob("dryRun", DRY_RUN_DESC)],
+        tool_with_annotations("leantime_update_ticket", format!("Update an existing ticket/task. Only the provided fields are changed (Leantime's patch API — only the provided fields change). The description is {} and replaces the previous description entirely. Only set editorId when you intend to change the assignment (validate user IDs with leantime_list_project_users(projectId)). Call directly when every value was explicitly given or resolves unambiguously. Prefer dryRun: true first when you interpreted the request or chose values yourself — show the from → to diff and ask for confirmation before executing.", md),
+            vec![rs("ticketId", "The ticket ID"), os("headline", "New ticket title"), os("description", format!("New description in {}", md)), os("type", "New ticket type"), on("status", "New status ID"), on("priority", "New priority (1-5)"), os("milestoneId", "New milestone ID"), os("sprintId", "New sprint ID"), os("editorId", "New assigned user ID (validates against the project's users (leantime_list_project_users))"), os("tags", "New comma-separated tags"), os("storypoints", "New story points"), os("dateToFinish", "New due date (YYYY-MM-DD)"), os("dependingTicketId", "Parent ticket ID (for subtasks)"), on("planHours", "Planned hours estimate"), ob("dryRun", DRY_RUN_DESC)],
             vec!["ticketId"], Box::new(h_update_ticket), ToolAnnotations::write()),
         tool_with_annotations("leantime_delete_ticket", "Delete a ticket. Destructive: requires explicit user approval (confirm: true) unless LEANTIME_MCP_DESTRUCTIVE_POLICY is set otherwise. Prefer updating the status to a 'done/cancelled' state when possible.",
             vec![rs("ticketId", "The ticket ID"), ob("confirm", "MUST be true to actually delete (ask the user for explicit approval first)")],

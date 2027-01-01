@@ -62,6 +62,7 @@ async fn progress_token_yields_notifications_before_response() {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.users.getAll"}).to_string(),
         ))
+        .expect(0) // SPEC-023: unassigned bulk create never asks for the user roster
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(json!({"jsonrpc": "2.0", "result": [], "id": 1}).to_string())
@@ -107,7 +108,8 @@ async fn progress_token_yields_notifications_before_response() {
         .await
         .unwrap();
 
-    // 2-item bulk create → users.getAll + 2 × addTicket = 3 progress steps.
+    // 2-item bulk create → 2 × addTicket = 2 progress steps (SPEC-023: no
+    // users lookup when every item is `unassigned:true`).
     let tickets: Vec<Value> = (1..=2)
         .map(|i| json!({ "headline": format!("stdio progress {}", i), "unassigned": true }))
         .collect();
@@ -130,7 +132,7 @@ async fn progress_token_yields_notifications_before_response() {
 
     assert_eq!(
         notifications.len(),
-        3,
+        2,
         "all notifications: {:?}",
         notifications
     );
@@ -142,9 +144,9 @@ async fn progress_token_yields_notifications_before_response() {
     assert!(notifications[0]["params"]["message"]
         .as_str()
         .unwrap()
-        .contains("users.getAll"));
-    assert_eq!(notifications[2]["params"]["progress"], json!(3));
-    assert!(notifications[2]["params"]["message"]
+        .contains("addTicket"));
+    assert_eq!(notifications[1]["params"]["progress"], json!(2));
+    assert!(notifications[1]["params"]["message"]
         .as_str()
         .unwrap()
         .contains("addTicket"));
