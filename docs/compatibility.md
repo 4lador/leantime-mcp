@@ -7,8 +7,8 @@ Which Leantime versions `leantmcp` is actually tested against — and what
 
 | Leantime image | Role in the matrix | Exercised by | Known version behavior |
 | --- | --- | --- | --- |
-| `3.7.3` | Oldest supported pin | CI job `local-e2e` (required) + `scripts/e2e-matrix.sh` | Legacy route `tickets.patch` (no `patchTicket`), array-wrapped `addTicket` id (`["42"]`), no `api.config.getSystemInfo` / `users.getAssignableRoles` (diagnostics fall back), pre-3.19 looser permissions |
-| `3.13.2` | Modern pinned release | CI job `local-e2e-3-13-2` + `scripts/e2e-matrix.sh` | `@api` allowlist with `patchTicket` (negotiated route), bare ids |
+| `3.7.3` | Oldest supported pin | CI job `local-e2e` (required) + `scripts/e2e-matrix.sh` | Legacy route `tickets.patch` (no `patchTicket`), array-wrapped `addTicket` id (`["42"]`), no `api.config.getSystemInfo` / `users.getAssignableRoles` (diagnostics fall back), no personal-token CLI (`Bearer` smoke skipped), pre-3.19 looser permissions |
+| `3.13.2` | Modern pinned release | CI job `local-e2e-3-13-2` + `scripts/e2e-matrix.sh` | `@api` allowlist with `patchTicket` (negotiated route), bare ids, `getSystemInfo` + `getAssignableRoles` present, personal access tokens (`Authorization: Bearer`) accepted |
 | `3.18.0` | Last pin before the permission alignment | `scripts/e2e-matrix.sh` only (not a pinned CI job) | Before "API methods follow their pages" (older, looser permission enforcement) |
 | `3.19.1` | Permission-alignment boundary | CI job `local-e2e-3-19-1` (required) + `scripts/e2e-matrix.sh` | Page-aligned API permissions, non-admin role handling (Editor / Company Manager), `getSystemInfo` + `getAssignableRoles`, project created by a key is accessible to that key |
 | `:latest` | Drift canary (floating tag) | CI job `local-e2e-latest` + `scripts/e2e-matrix.sh` | Not a fixed version — whatever Leantime publishes last. A failure here is the early warning for the next API change |
@@ -30,8 +30,8 @@ On every image above:
    keys: **strict** on Leantime ≥ 3.19 (`LEANTIME_E2E_STRICT_PERMS=1`),
    tolerant on older images where permissions were looser.
 4. **Bearer smoke** — `tests/e2e/run.sh` with a personal access token minted
-   inside the instance when `php bin/leantime auth:create-bearer-token` is
-   available; skipped with a loud message otherwise.
+   inside the instance via `php bin/leantime auth:create-bearer-token`;
+   skipped with a loud message on versions without that CLI (`3.7.3`).
 5. **`doctor` live** — version, key role, capability report (in the smoke
    step).
 

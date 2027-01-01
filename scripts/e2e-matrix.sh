@@ -29,7 +29,15 @@ fi
 echo "→ building release binary"
 cargo build --release
 
-BIN="$(pwd)/target/release/leantmcp"
+# Resolve cargo's real target directory (CARGO_TARGET_DIR may redirect it —
+# a stale ./target/release binary would silently be used otherwise).
+TARGET_DIR="$(cargo metadata --no-deps --format-version 1 \
+  | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')"
+BIN="${TARGET_DIR}/release/leantmcp"
+if [ ! -x "$BIN" ]; then
+  echo "✗ built binary not found at $BIN" >&2
+  exit 1
+fi
 URL="http://localhost:8090"
 
 for tag in $IMAGES; do
