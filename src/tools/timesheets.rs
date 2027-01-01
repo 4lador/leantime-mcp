@@ -178,6 +178,11 @@ fn h_list_timesheets(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Val
         let mut c = cl.lock().await;
         let date_from = a.get("dateFrom").and_then(|v| v.as_str()).unwrap_or("");
         let date_to = a.get("dateTo").and_then(|v| v.as_str()).unwrap_or("");
+        let date_from_end = if date_from.len() == 10 {
+            format!("{} 00:00:00", date_from)
+        } else {
+            date_from.to_string()
+        };
         // A bare YYYY-MM-DD dateTo means "end of that day" — Leantime's
         // whereBetween would otherwise exclude everything after 00:00:00.
         let date_to_end = if date_to.len() == 10 {
@@ -185,7 +190,10 @@ fn h_list_timesheets(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Val
         } else {
             date_to.to_string()
         };
-        let mut p = json!({ "dateFrom": date_from, "dateTo": date_to_end });
+        // Both bounds are sent as full datetimes: Leantime 3.19 no longer
+        // treats a bare dateFrom as midnight (verified on 3.19.1 — a bare
+        // date excluded entries logged earlier the same day).
+        let mut p = json!({ "dateFrom": date_from_end, "dateTo": date_to_end });
         if let Some(pid) = a
             .get("projectId")
             .and_then(|v| v.as_str())

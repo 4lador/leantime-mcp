@@ -226,7 +226,7 @@ async fn list_timesheets_extends_date_to_end_of_day() {
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.timesheets.getAll", "params": {
-                "dateFrom": "2026-01-01", "dateTo": "2026-01-31 23:59:59", "projectId": "4"
+                "dateFrom": "2026-01-01 00:00:00", "dateTo": "2026-01-31 23:59:59", "projectId": "4"
             }})
             .to_string(),
         ))
