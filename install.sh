@@ -33,7 +33,7 @@ detect_arch() {
 get_latest_version() {
   curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
     | grep '"tag_name"' \
-    | sed -E 's/.*"tag_name":\s*"([^"]+)".*/\1/'
+    | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/'
 }
 
 # Append an idempotent, marker-delimited PATH block to the shell rc files.
