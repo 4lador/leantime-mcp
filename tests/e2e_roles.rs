@@ -191,13 +191,41 @@ async fn editor_role_e2e() {
         .map(id_str)
         .unwrap_or_else(|| "1".into());
 
-    // Global roster: Administrator-only on ≥ 3.19. Error must stay actionable.
+    // Global roster: Administrator-only on ≥ 3.19. The tool is project-aware:
+    // without projectId it falls back to the visible project's users (single
+    // project) or lists the visible projects when several exist; with an
+    // explicit projectId it calls the project scope directly.
     let r = e.call("leantime_list_users", json!({})).await;
     if r.is_error {
+        assert!(strict_perms(), "[list_users] unexpected error: {}", r.text);
         assert_actionable_denial(&r, "Administrator", "list_users");
-        assert!(r.text.contains("leantime_list_project_users"), "{}", r.text);
+        assert!(r.text.contains("projectId"), "{}", r.text);
     } else {
-        assert!(!strict_perms(), "[list_users] must be refused on ≥ 3.19");
+        let users = &ok(&r, "list_users").parsed;
+        assert!(
+            users.as_array().map(|a| !a.is_empty()).unwrap_or(false),
+            "list_users returned no users: {}",
+            r.text
+        );
+    }
+
+    let r = e
+        .call("leantime_list_users", json!({"projectId": pid}))
+        .await;
+    let scoped = ok(&r, "list_users(projectId)").parsed.clone();
+    if let Some(expected) = editor_id.as_deref() {
+        let found = scoped
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .any(|u| u.get("id").map(id_str).as_deref() == Some(expected))
+            })
+            .unwrap_or(false);
+        assert!(
+            found,
+            "user {} not in list_users(projectId) result: {}",
+            expected, r.text
+        );
     }
 
     // Company-wide timesheets report: manager+ on ≥ 3.19.
@@ -436,6 +464,12 @@ async fn company_manager_role_e2e() {
         "Manager key sees no project: {}",
         r.text
     );
+    let first_pid = projects
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|p| p.get("id"))
+        .map(id_str)
+        .unwrap_or_default();
 
     let r = e.call("leantime_list_clients", json!({})).await;
     let clients = ok(&r, "list_clients").parsed.clone();
@@ -455,13 +489,36 @@ async fn company_manager_role_e2e() {
         .await;
     ok(&r, "list_timesheets");
 
-    // Global roster stays Administrator-only on ≥ 3.19 even for manager.
+    // Global roster stays Administrator-only on ≥ 3.19 even for manager;
+    // `leantime_list_users` routes to project scope instead (single visible
+    // project fallback, actionable list when several, or explicit projectId).
     let r = e.call("leantime_list_users", json!({})).await;
     if r.is_error {
+        assert!(strict_perms(), "[list_users] unexpected error: {}", r.text);
         assert_actionable_denial(&r, "Administrator", "list_users");
+        assert!(
+            r.text.contains("Visible projects") || r.text.contains("No project is visible"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains("projectId"), "{}", r.text);
     } else {
-        assert!(!strict_perms(), "[list_users] must be refused on ≥ 3.19");
+        assert!(
+            r.parsed.is_array(),
+            "list_users should return a user array: {}",
+            r.text
+        );
     }
+
+    let r = e
+        .call("leantime_list_users", json!({"projectId": first_pid}))
+        .await;
+    let scoped = ok(&r, "list_users(projectId)").parsed.clone();
+    assert!(
+        scoped.is_array(),
+        "list_users(projectId) should return an array: {}",
+        r.text
+    );
 
     // Project creation + immediate access: the key created the project, so
     // it must be able to read it and work inside it without extra ticking.
