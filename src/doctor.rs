@@ -381,7 +381,12 @@ pub async fn live_checks(url: &str, key: &str) -> Vec<DoctorCheck> {
         });
         unexpected |= unexp;
 
-        let r_projects = c.call("Projects.getAll", json!({})).await;
+        let r_projects = match &info.projects {
+            // Reuse the health-probe fallback answer: one request less on old
+            // instances (keeps `doctor` inside the default 10 req/min budget).
+            Some(p) => Ok(p.clone()),
+            None => c.call("Projects.getAll", json!({})).await,
+        };
         match &r_projects {
             Ok(p) => {
                 let pid = p

@@ -299,11 +299,15 @@ pub fn users_simplified(users: &[Value]) -> Vec<(String, String)> {
 // ---------------------------------------------------------------------------
 
 /// Result of [`health_probe`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct InstanceInfo {
     /// Leantime version when `api.config.getSystemInfo` answered; `None` when
     /// the probe had to fall back to a plain read (old instance / role gate).
     pub version: Option<Version>,
+    /// `Projects.getAll` answer when the fallback was used (reused by the
+    /// `doctor` capability report to avoid a second low-rate-limit call);
+    /// `None` when `getSystemInfo` answered directly.
+    pub projects: Option<Value>,
 }
 
 /// Health probe used by `doctor`, `key test`, `key rotate` verification and
@@ -316,7 +320,10 @@ pub async fn health_probe(c: &mut LeantimeClient) -> Result<InstanceInfo, ApiErr
         Ok(v) => {
             let version = parse_system_info_version(&v);
             c.publish_version(version);
-            Ok(InstanceInfo { version })
+            Ok(InstanceInfo {
+                version,
+                projects: None,
+            })
         }
         Err(e)
             if matches!(
@@ -325,9 +332,12 @@ pub async fn health_probe(c: &mut LeantimeClient) -> Result<InstanceInfo, ApiErr
             ) =>
         {
             match c.call("Projects.getAll", json!({})).await {
-                Ok(_) => {
+                Ok(projects) => {
                     c.publish_version(None);
-                    Ok(InstanceInfo { version: None })
+                    Ok(InstanceInfo {
+                        version: None,
+                        projects: Some(projects),
+                    })
                 }
                 Err(e) => Err(e),
             }

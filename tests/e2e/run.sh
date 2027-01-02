@@ -70,7 +70,7 @@ expect_contains "list_users" "$R" '\"name\"'   # escaped: the tool payload is JS
 # 6. doctor — assert on the EXIT CODE (captured past || true), not on '✓':
 # doctor always prints ✓ for local checks even when it exits 1 with
 # ✗ key validation, so a grep on '✓' could never fail.
-R=$(env LEANTIME_URL="$URL" LEANTIME_API_KEY="$KEY" timeout 10 "$BIN" doctor 2>&1 || echo "__DOCTOR_FAILED__")
+R=$(env LEANTIME_URL="$URL" LEANTIME_API_KEY="$KEY" timeout 30 "$BIN" doctor 2>&1 || echo "__DOCTOR_FAILED__")
 if ! echo "$R" | grep -q "__DOCTOR_FAILED__" && echo "$R" | grep -q '✓'; then
     echo "  [OK] doctor"
     PASS=$((PASS+1))
