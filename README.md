@@ -57,7 +57,7 @@ An example session (abridged):
 **Linux / macOS (x86_64, aarch64):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/4lador/leantime-mcp/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/4lador/leantime-mcp/main/install.sh | bash
 ```
 
 **Windows (PowerShell):**

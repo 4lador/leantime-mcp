@@ -156,6 +156,8 @@ main() {
 }
 
 # Sourced by tests (tests/install_sh_test.sh) without downloading anything.
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+# BASH_SOURCE is unset under `set -u` when the script is piped into bash
+# (`curl … | bash`) — treat that (like direct execution) as "run main".
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
   main "$@"
 fi

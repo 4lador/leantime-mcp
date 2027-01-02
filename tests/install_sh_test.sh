@@ -103,4 +103,55 @@ if [ "$(id -u)" -ne 0 ]; then
   pass "non-writable PATH dirs skipped"
 fi
 
+# 9. Piped execution (`curl … | bash`): BASH_SOURCE is unset under `set -u`
+# when the script is read from stdin — main must still run (the bug fixed on
+# main: "BASH_SOURCE[0]: unbound variable" before main).
+H8="$TMP/home8"
+mkdir -p "$H8"
+STUBBIN="$TMP/stubbin"
+mkdir -p "$STUBBIN"
+FAKE_ARTIFACT="$TMP/fake-leantmcp"
+printf '#!/bin/sh\necho stub-leantmcp\n' > "$FAKE_ARTIFACT"
+if command -v sha256sum >/dev/null 2>&1; then
+  FAKE_SHA="$(sha256sum "$FAKE_ARTIFACT" | awk '{print $1}')"
+else
+  FAKE_SHA="$(shasum -a 256 "$FAKE_ARTIFACT" | awk '{print $1}')"
+fi
+export FAKE_ARTIFACT FAKE_SHA
+cat > "$STUBBIN/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  *api.github.com*releases/latest*)
+    printf '{"tag_name": "v9.9.9"}\n'
+    exit 0
+    ;;
+esac
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    http*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] || exit 1
+case "$url" in
+  *.sha256) printf '%s  leantmcp\n' "$FAKE_SHA" > "$out" ;;
+  *) cp "$FAKE_ARTIFACT" "$out" ;;
+esac
+STUB
+chmod +x "$STUBBIN/curl"
+INSTALL8="$H8/.local/bin"
+if ! HOME="$H8" LEANTMCP_INSTALL_DIR="$INSTALL8" \
+  PATH="$STUBBIN:$INSTALL8:/usr/bin:/bin" \
+  bash -s < "$SCRIPT" > "$TMP/piped.log" 2>&1; then
+  cat "$TMP/piped.log" >&2
+  fail "install.sh failed when piped into bash (BASH_SOURCE unset under set -u)"
+fi
+[ -x "$INSTALL8/leantmcp" ] || fail "piped install did not install the binary"
+assert_contains "$TMP/piped.log" 'Installed leantmcp v9.9.9'
+pass "piped execution (curl | bash) runs main"
+
 echo "=== install.sh tests: all passed ==="
