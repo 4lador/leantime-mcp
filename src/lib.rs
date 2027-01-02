@@ -37,3 +37,5 @@ pub mod markdown;
 pub mod restore;
 /// The 43 MCP tools.
 pub mod tools;
+/// SPEC-022 — update check, agent notice and self-update.
+pub mod update;

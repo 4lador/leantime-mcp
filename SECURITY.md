@@ -37,6 +37,7 @@ Also see the [RustSec advisories database](https://rustsec.org/advisories/) — 
 - Instance names are validated before being joined into filesystem paths; file writes are created private-by-design and the keyring directory chain is 0700.
 - Server-controlled inputs are bounded: Retry-After capped at 60s, HTTP responses at 64 MB (enforced while streaming, including chunked bodies), markdown input at 1 MB, list nesting at depth 32. Stdin lines over 10 MB are rejected — a policy against protocol confusion (the line is buffered before rejection; the peer is the local, trusted harness).
 - Plain `http://` instance URLs warn at `url set` and server startup (the key would travel unencrypted); localhost is exempt.
+- Update check: at most one HTTPS GET per 24 h to GitHub's releases API (`api.github.com/repos/4lador/leantime-mcp/releases/latest`), carrying only `User-Agent: leantmcp/<version>` — no credential, no identifier. Disabled with `LEANTMCP_NO_UPDATE_CHECK=1`. `leantmcp update` additionally downloads the release asset and its `.sha256` and verifies the digest before replacing the binary.
 
 ## Expectations
 

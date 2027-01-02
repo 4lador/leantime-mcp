@@ -32,6 +32,10 @@ fn set_home(dir: &PathBuf) -> std::sync::MutexGuard<'static, ()> {
     std::env::remove_var("LEANTIME_API_KEY");
     std::env::remove_var("LEANTIME_INSTANCE");
     std::env::remove_var("XDG_CONFIG_HOME");
+    std::env::remove_var("LEANTMCP_NO_UPDATE_CHECK");
+    std::env::remove_var("LEANTMCP_CACHE_DIR");
+    std::env::remove_var("LEANTMCP_UPDATE_API_URL");
+    std::env::remove_var("LEANTMCP_UPDATE_DOWNLOAD_BASE");
     guard
 }
 
@@ -249,6 +253,7 @@ fn doctor_cli_reports_real_opencode_path() {
         .env_remove("LEANTIME_INSTANCE")
         .env_remove("XDG_CONFIG_HOME")
         .env("HOME", &dir)
+        .env("LEANTMCP_NO_UPDATE_CHECK", "1")
         .output()
         .expect("spawn leantmcp doctor");
     let stdout = String::from_utf8_lossy(&out.stdout);

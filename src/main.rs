@@ -1,4 +1,4 @@
-use leantmcp::{client, config, doctor, harness, tools};
+use leantmcp::{client, config, doctor, harness, tools, update};
 
 use clap::{Arg, Command};
 use serde_json::json;
@@ -159,6 +159,12 @@ async fn main() {
                 ),
         )
         .subcommand(
+            Command::new("update")
+                .about("Update leantmcp to the latest GitHub release (or check with --check)")
+                .arg(Arg::new("check").long("check").action(clap::ArgAction::SetTrue)
+                    .help("Only report whether an update is available (exit 0 up to date, 1 update available, 2 error)")),
+        )
+        .subcommand(
             Command::new("doctor").about("Health check"),
         )
         .get_matches();
@@ -181,6 +187,7 @@ async fn main() {
         Some(("backup", args)) => handle_backup(args).await,
         Some(("restore", args)) => handle_restore(args).await,
         Some(("tools", sub)) => handle_tools(sub),
+        Some(("update", args)) => handle_update(args).await,
         Some(("doctor", _)) => {
             doctor::run_doctor().await;
         }
@@ -208,6 +215,11 @@ async fn serve() {
     if let Some(w) = config::http_warning(&env.url) {
         eprintln!("{}", w);
     }
+
+    // SPEC-022: update notice notifier. The cache is read once here and the
+    // refresh runs out of band; nothing in the tools/call path touches the
+    // file system or the network.
+    let update_notifier = update::start_serve_updates();
 
     // Idempotency journal base: the resolved instance profile dir, or the
     // keyring root when the server runs on pure env credentials.
@@ -352,7 +364,7 @@ async fn serve() {
                     }).map(|a| (a.len() + 1) as u64);
                     client.lock().await.set_progress(token.clone(), total, out_tx.clone());
                 }
-                let result = match active_registry.iter().find(|t| t.name == name) {
+                let mut result = match active_registry.iter().find(|t| t.name == name) {
                     Some(t) => (t.handler)(args, client.clone()).await,
                     None => {
                         // Option C: a disabled tool gets an actionable error,
@@ -369,6 +381,12 @@ async fn serve() {
                 };
                 if progress_token.is_some() {
                     client.lock().await.clear_progress();
+                }
+                // SPEC-022: attach the update notice (once per process) as an
+                // extra content block; the handler's JSON block and isError
+                // are untouched.
+                if let Some(text) = update_notifier.take_notice() {
+                    update::attach_notice(&mut result, &text);
                 }
                 Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
             }
@@ -393,6 +411,70 @@ async fn serve() {
 // ---------------------------------------------------------------------------
 // CLI handlers
 // ---------------------------------------------------------------------------
+
+async fn handle_update(args: &clap::ArgMatches) {
+    let endpoints = update::Endpoints::from_env();
+    let installed = update::installed_version();
+
+    if args.get_flag("check") {
+        match update::fetch_latest(update::EXPLICIT_TIMEOUT, &endpoints).await {
+            Ok(latest) if update::is_newer(installed, latest.version) => {
+                println!(
+                    "↑ leantmcp {} -> {} available — run: leantmcp update",
+                    installed, latest.version
+                );
+                std::process::exit(1);
+            }
+            Ok(_) => println!("✓ leantmcp {} is up to date", installed),
+            Err(e) => {
+                eprintln!("✗ could not determine latest version: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("✗ could not resolve the current binary path: {e}");
+            std::process::exit(1);
+        }
+    };
+    let cargo_home = update::cargo_home();
+    let cache = update::cache_path();
+    match update::perform_update(
+        installed,
+        &exe,
+        cargo_home.as_deref(),
+        &endpoints,
+        cache.as_deref(),
+        update::now_secs(),
+    )
+    .await
+    {
+        Ok(update::UpdateOutcome::UpToDate { installed, .. }) => {
+            println!("✓ leantmcp {} is up to date", installed)
+        }
+        Ok(update::UpdateOutcome::Managed { command }) => {
+            println!("leantmcp was installed with cargo — update it with: {command}")
+        }
+        Ok(update::UpdateOutcome::Updated {
+            installed,
+            latest,
+            path,
+        }) => println!(
+            "✓ updated leantmcp {} -> {} ({})",
+            installed,
+            latest,
+            path.display()
+        ),
+        Err(e) => {
+            eprintln!("✗ {}", e);
+            std::process::exit(e.exit_code());
+        }
+    }
+}
 
 async fn handle_key(sub: &clap::ArgMatches) {
     match sub.subcommand() {

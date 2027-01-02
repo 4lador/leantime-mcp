@@ -445,6 +445,16 @@ pub async fn run_doctor() {
         results.extend(live_checks(url, key).await);
     }
 
+    // SPEC-022: connector version check (forced, independent of the Leantime
+    // credentials; never a `fail`, exit code unaffected).
+    results.push(
+        crate::update::update_row(
+            crate::update::installed_version(),
+            &crate::update::Endpoints::from_env(),
+        )
+        .await,
+    );
+
     // Print
     let mut failed = false;
     for (label, status, detail) in &results {

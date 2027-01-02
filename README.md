@@ -126,6 +126,17 @@ leantmcp instance add …    # multiple Leantime instances (see Harness setup)
 
 `LEANTIME_URL` / `LEANTIME_API_KEY` environment variables remain available as per-run overrides; `LEANTIME_INSTANCE` selects a profile. Resolution order: env (explicit override) → `LEANTIME_INSTANCE` profile → the `default` file.
 
+## Updating
+
+`leantmcp` checks the latest GitHub release at most once per 24 h (shared per-machine cache) and attaches a one-time notice to the first tool result of a process when a newer version exists; `leantmcp doctor` adds a `connector version` row.
+
+```bash
+leantmcp update --check   # exit 0 up to date, 1 update available, 2 error
+leantmcp update           # download, verify SHA-256, atomically replace (standalone installs)
+```
+
+Cargo-installed binaries (`$CARGO_HOME/bin`) are never replaced in place — the command prints `cargo install leantime-mcp --force`. Disable passive checks with `LEANTMCP_NO_UPDATE_CHECK=1` (the explicit `update` command still works). Mirrors/tests can override `LEANTMCP_UPDATE_API_URL` and `LEANTMCP_UPDATE_DOWNLOAD_BASE`; the cache directory is `LEANTMCP_CACHE_DIR` (default: the OS cache directory / `leantmcp`).
+
 ## Safety
 
 This software is provided without warranty (MIT). It drives Leantime with your Leantime credential (API key or personal access token) on your behalf — **back up your Leantime data** before letting agents operate on it.
