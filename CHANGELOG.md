@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.11.1 — 2027-01-02
+
+### Fixed
+
+- **`leantime_list_users` now routes to the right scope for assignment (SPEC-023 follow-up).** With an optional `projectId`, it calls `projects.getUsersAssignedToProject` directly — the project's users, which works for Editor / Company Manager roles on Leantime ≥ 3.19 where the company roster (`users.getAll`) is Administrator-only. Without `projectId` it still returns the global roster when the role allows it; on a `-32001` refusal it falls back to the visible project's users when the key sees exactly one project (the typical single-project API key), or returns an actionable error listing the visible projects (`id (name)`) and how to pass `projectId`. Project-scope refusals explain the project tick/visibility fix; the refusal is memoized so a second call makes no doomed roster request. `denied_message` and the `leantmcp doctor` capability report now point to the project-aware `leantime_list_users`. `leantime_list_project_users` shares the same project-list helper and gains the actionable project-scope denial message. Tests: `tests/list_users_test.rs` (admin roster unchanged, explicit projectId without roster call, single-project fallback, multiple-projects list, zero-project, project denial, memoized roster refusal, shared helper shape/denial).
+
 ## v2.11.0 — 2027-01-02
 
 ### Added

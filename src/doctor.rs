@@ -364,7 +364,7 @@ pub async fn live_checks(url: &str, key: &str) -> Vec<DoctorCheck> {
         parts.push(match &r_users {
             Ok(_) => label,
             Err(e) if e.is_permission_denied() => format!(
-                "{label} (Administrator required) — leantime_list_project_users still works"
+                "{label} (Administrator required) — leantime_list_users routes to project users"
             ),
             Err(_) => label,
         });

@@ -244,7 +244,7 @@ Raw HTML in descriptions is escaped before reaching Leantime — it renders as l
 
 | Tool | Description |
 |------|-------------|
-| `leantime_list_users` | List all users (id, name) — Administrator role on Leantime ≥ 3.19; for assignment prefer `leantime_list_project_users` |
+| `leantime_list_users` | List users for assignment — company roster for Administrators; with optional `projectId` (or a single visible project) returns that project's users, which works for Editor/Company Manager roles on Leantime ≥ 3.19 |
 
 **Bulk operations**
 

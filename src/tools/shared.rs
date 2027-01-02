@@ -405,6 +405,51 @@ pub(super) fn users_list(users: &[(String, String)]) -> String {
         .join(", ")
 }
 
+/// Project-scoped user list for assignment (the valid `editorId` candidates
+/// for a project): `projects.getUsersAssignedToProject` works for Editor and
+/// Company Manager roles on Leantime ≥ 3.19, where the global roster
+/// (`users.getAll`) is admin-only. Shared by `leantime_list_project_users`
+/// and the project fallback of `leantime_list_users`.
+pub(super) async fn project_users_result(c: &mut LeantimeClient, pid: &str) -> Value {
+    match c
+        .call(
+            "projects.getUsersAssignedToProject",
+            json!({"projectId": pid}),
+        )
+        .await
+    {
+        Ok(r) => {
+            let simplified: Vec<Value> = r
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|u| {
+                            let mut o = json!({
+                                "id": u.get("id").map(|v| match v { Value::String(s) => json!(s), other => json!(other.to_string()) }).unwrap_or(json!("")),
+                                "name": format!("{} {}",
+                                    u.get("firstname").and_then(|v| v.as_str()).unwrap_or(""),
+                                    u.get("lastname").and_then(|v| v.as_str()).unwrap_or("")).trim(),
+                            });
+                            if let Some(role) = u.get("projectRole") {
+                                if !role.is_null() {
+                                    o["role"] = role.clone();
+                                }
+                            }
+                            o
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ok_result(&json!(simplified))
+        }
+        Err(e) if e.is_permission_denied() => error_result(&crate::compat::denied_message(
+            crate::compat::Cap::UsersOfProject,
+            &e,
+        )),
+        Err(e) => error_result(&e.to_string()),
+    }
+}
+
 /// Assignment enforcement on create (SPEC-023). `users` is `None` when the
 /// key cannot obtain a user list (non-admin role on Leantime ≥ 3.19 without
 /// a project-scoped fallback): a provided `editorId` is then accepted

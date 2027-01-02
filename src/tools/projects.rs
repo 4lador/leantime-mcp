@@ -126,28 +126,7 @@ fn h_list_project_users(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = 
     Box::pin(async move {
         let mut c = cl.lock().await;
         let pid = a.get("projectId").and_then(|v| v.as_str()).unwrap_or("");
-        match c
-            .call(
-                "projects.getUsersAssignedToProject",
-                json!({"projectId": pid}),
-            )
-            .await
-        {
-            Ok(r) => {
-                let simplified: Vec<Value> = r.as_array().map(|arr| arr.iter().map(|u| {
-                    let mut o = json!({
-                        "id": u.get("id").map(|v| match v { Value::String(s) => json!(s), other => json!(other.to_string()) }).unwrap_or(json!("")),
-                        "name": format!("{} {}",
-                            u.get("firstname").and_then(|v| v.as_str()).unwrap_or(""),
-                            u.get("lastname").and_then(|v| v.as_str()).unwrap_or("")).trim(),
-                    });
-                    if let Some(role) = u.get("projectRole") { if !role.is_null() { o["role"] = role.clone(); } }
-                    o
-                }).collect()).unwrap_or_default();
-                ok_result(&json!(simplified))
-            }
-            Err(e) => error_result(&e.to_string()),
-        }
+        project_users_result(&mut c, pid).await
     })
 }
 

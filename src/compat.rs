@@ -83,7 +83,7 @@ impl Cap {
     pub fn workaround(self) -> Option<&'static str> {
         match self {
             Cap::UsersGlobal => Some(
-                "Use leantime_list_project_users(projectId) to list a project's users for assignment.",
+                "Use leantime_list_users(projectId) or leantime_list_project_users(projectId) to list a project's users for assignment.",
             ),
             Cap::ClientsList => Some(
                 "The connector derives clients from the projects the key can see.",

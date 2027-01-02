@@ -609,11 +609,6 @@ async fn permission_denials_become_actionable_tool_errors() {
 
     let cases: Vec<(&str, Value, &str)> = vec![
         (
-            "leantime_list_users",
-            json!({}),
-            "leantime_list_project_users",
-        ),
-        (
             "leantime_list_timesheets",
             json!({"dateFrom": "2026-01-01", "dateTo": "2026-01-31"}),
             "Company Manager",

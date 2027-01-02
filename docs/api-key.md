@@ -35,7 +35,7 @@ version:
 | Tickets, subtasks, milestones, sprints, comments, time logging, bulk, backup, project reads, `leantime_list_project_users` | ✅ | ✅ | ✅ |
 | `leantime_create_project`, `leantime_update_project`, CLI `restore` | ❌ | ✅ | ✅ |
 | `leantime_list_timesheets` (everyone's time) | ❌ | ✅ | ✅ |
-| `leantime_list_users` (`users.getAll`) | ❌ | ❌ | ✅ |
+| `leantime_list_users` — company roster (`users.getAll`) / project-scoped (`projectId` or a single visible project) | ❌ global · ✅ project | ❌ global · ✅ project | ✅ |
 | `leantime_list_clients` (direct list — the connector falls back to deriving clients from visible projects for non-admins) | ❌ | ❌ | ✅ |
 | API keys, company settings, plugins | ❌ | ❌ | ✅ (Owner for everything) |
 
@@ -103,6 +103,14 @@ project is not visible to it. The connector's message tells you which:
 Leantime RPC error [-32001]: You are not allowed to perform this action. — permission denied: edit a project requires the Company Manager role (or higher) on this Leantime instance. The API key must also be allowed on the project — tick it in Company Settings → API Keys, or make the project visible to everyone in the workspace.
 ```
 
+For assignment, `leantime_list_users` is project-aware since v2.11.1: pass
+`projectId` (or omit it when the key sees a single project) and it returns
+that project's users — the valid `editorId` candidates — even for Editor /
+Company Manager roles, where the company-wide roster (`users.getAll`) is
+refused. With several visible projects and no `projectId`, it lists them so
+the caller can choose; `leantime_list_project_users(projectId)` remains the
+direct project-scoped call.
+
 ## Leantime versions
 
 - **Leantime ≥ 3.19** enforces page-level permissions on `@api` methods (the
@@ -124,7 +132,7 @@ Leantime RPC error [-32001]: You are not allowed to perform this action. — per
 ✓ key validation: valid — Leantime 3.19.1
 ✓ leantime version: 3.19.1
 ✓ key role: editor (level 20)
-✓ key capabilities: users list: refused (role insufficient) (Administrator required) — leantime_list_project_users still works · clients list: refused (role insufficient) — derived from projects · project users: allowed
+✓ key capabilities: users list: refused (role insufficient) (Administrator required) — leantime_list_users routes to project users · clients list: refused (role insufficient) — derived from projects · project users: allowed
 ```
 
 A `warn` on a capability (`refused (role insufficient)`) is **not** a broken
